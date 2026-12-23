@@ -16,6 +16,8 @@ marked "Fork" are this fork's own; the others are upstream's.
 - The quota-below and quota-error rules start the CLI too, not only quota-above.
 - Nothing is shown before the first report, instead of cards that ask you to configure accounts which are set up. When
   the CLI cannot be read at all, the widgets that follow the shared list say so too.
+- Synthetic's weekly credits show the share that was used. The share that is left was shown as used.
+- The shared list keeps a `[[custom]]` provider of ai-usagebar, such as `custom:mytool`. It was dropped when saved.
 - `/api/refresh` asks the CLI again at once. The option is translated into Romanian and Persian too, 25 languages in all.
 
 ## Fork 0.10.1 — 2026-11-24

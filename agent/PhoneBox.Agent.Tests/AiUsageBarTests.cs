@@ -28,14 +28,14 @@ public sealed class AiUsageBarTests
     }
 
     [Fact]
-    public void InterpretsRemainingPercentAndRetainsBalanceWithoutInventingQuota()
+    public void KeepsTheUsedShareOfARefillingBudgetAndRetainsBalanceWithoutInventingQuota()
     {
         var provider = Assert.Single(AiUsageBar.Parse("""
             {"entries":[{"id":"synthetic","fetched_at":"2026-11-21T18:00:00Z","metrics":[
-              {"label":"Weekly","percent":60,"reading":"left"},
+              {"label":"Weekly credits","percent":30,"percent_precise":29.52,"reading":"left","regen":"2%"},
               {"label":"Credits","headline":"value","value":"$12.40","percent":0}]}]}
             """, Now));
-        Assert.Equal(40, Assert.Single(provider.Limits).Percent);
+        Assert.Equal(29.52, Assert.Single(provider.Limits).Percent);
         Assert.Equal("Credits: $12.40", provider.Extra);
     }
 
@@ -352,11 +352,11 @@ public sealed class AiUsageBarTests
                 var path = Path.Combine(folder, $"config-{on}.json");
                 File.WriteAllText(path, JsonSerializer.Serialize(new
                 {
-                    codexBar = new { aiUsageBar = on, providers = new[] { "claude@me", "minimax", "supergrok", "codex", "codex", "<b>", "" } },
+                    codexBar = new { aiUsageBar = on, providers = new[] { "claude@me", "minimax", "supergrok", "custom:mytool", "codex", "codex", "<b>", "" } },
                 }));
                 return new ConfigStore(path).Get().CodexBar.Providers;
             }
-            Assert.Equal(["minimax", "codex", "claude@me", "supergrok"], Saved(on: true));
+            Assert.Equal(["minimax", "codex", "claude@me", "supergrok", "custom:mytool"], Saved(on: true));
             Assert.Equal(["minimax", "codex"], Saved(on: false));
         }
         finally { Directory.Delete(folder, recursive: true); }

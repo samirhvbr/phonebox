@@ -112,9 +112,9 @@ internal static class AiUsageBar
                         if (Text(metric, "value", 120) is { } value) balances.Add(label + ": " + value);
                         continue;
                     }
+                    // always the used share: "reading": "left" only asks a frontend to draw what remains
                     var percent = Number(metric, "percent_precise") ?? Number(metric, "percent");
                     if (percent is null or < 0 or > 10_000) continue;
-                    if (Text(metric, "reading", 16) == "left") percent = Math.Max(0, 100 - percent.Value);
                     var window = Number(metric, "window_secs");
                     limits.Add(new QuotaLimit(label, percent.Value, Date(Text(metric, "reset_at", 64)),
                         window is > 0 and <= 31_536_000 ? (long)window.Value : null,

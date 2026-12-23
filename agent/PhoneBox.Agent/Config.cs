@@ -3919,9 +3919,9 @@ public sealed class CodexBarConfig
     public object ForPhone() => new { Providers, Rotate, PageSize, RotateInterval, CodexLiveQuota, GrokCliQuota, AiUsageBar };
 
     /// <summary>The ids of the shared list that may stay in it while <see cref="AiUsageBar"/> is on: it can also name what only
-    /// ai-usagebar knows, a named account ("claude@work") or a provider PhoneBox has no reader for.</summary>
+    /// ai-usagebar knows, a named account ("claude@work"), its own [[custom]] provider ("custom:mytool") or one PhoneBox has no reader for.</summary>
     internal string[] AiUsageBarIds() => !AiUsageBar ? [] : (Providers ?? []).Where(p => p is { Length: > 0 and <= 120 }
-        && p.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '@' or '-' or '_' or '.')).ToArray();
+        && p.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '@' or '-' or '_' or '.' or ':')).ToArray();
 }
 
 /// <summary>
