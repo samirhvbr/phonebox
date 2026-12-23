@@ -30,19 +30,69 @@ public sealed partial class ControlDeck
         _actionResults[action.Id] = result.ExitCode == 0 ? "Workflow dispatched" : "Dispatch failed";
         return new(result.ExitCode == 0, result.ExitCode == 0 ? null : "GitHub refused the workflow; check the computer's GitHub CLI account");
     }
-    private async Task<DeckResult> RouteAudio(DeckAction action, CancellationToken ct)
+    private static string? RouteAudioUnavailable(bool native, string? path)
     {
+        // Linux (pactl) moves the streams itself; Windows needs the SoundVolumeView helper
+        if (native || (OperatingSystem.IsWindows() && File.Exists(path))) return null;
+        return OperatingSystem.IsWindows() ? "Configure SoundVolumeView on the computer to use application routing"
+            : OperatingSystem.IsLinux() ? "Application routing needs pactl and a running sound server on the computer"
+            : "Application routing is not available on this computer";
+    }
+
+    private async Task<DeckResult> RouteAudio(string? target, string? device, CancellationToken ct,
+        string? actionId = null, DeckAudio? audio = null)
+    {
+        var native = _native.CanRouteApplications;
         var path = _config.Get().Controls.MixerExecutable;
-        if (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(path) || !File.Exists(path))
-            return new(false, "Configure SoundVolumeView on the computer to use application routing");
-        if (string.IsNullOrWhiteSpace(action.Target) || action.Target.Length > 256 || action.Device is null
-            || !Audio().Devices.Any(d => d.Id == action.Device && d.Direction == "output"))
+        if (RouteAudioUnavailable(native, path) is { } unavailable) return new(false, unavailable);
+        if (string.IsNullOrWhiteSpace(target) || target.Length > 256 || device is null
+            || !(audio ?? Audio()).Devices.Any(d => d.Id == device && d.Direction == "output"))
             return new(false, "Choose an application and an active output device");
-        var start = new ProcessStartInfo(path);
-        foreach (var arg in new[] { "/SetAppDefault", action.Device, "all", action.Target }) start.ArgumentList.Add(arg);
+        if (native)
+        {
+            var moved = _native.RouteApplication(target, device, ct);
+            Invalidate();
+            if (actionId is not null)
+                _actionResults[actionId] = moved switch { > 0 => "Routed", 0 => "Not playing", _ => "Routing request failed" };
+            return moved switch
+            {
+                > 0 => new(true),
+                0 => new(false, "The application is not playing any audio right now"),
+                _ => new(false, "The application routing request failed"),
+            };
+        }
+        var start = new ProcessStartInfo(path!); // checked above: without native routing the path exists
+        foreach (var arg in new[] { "/SetAppDefault", device, "all", target }) start.ArgumentList.Add(arg);
         var result = await ToolProcess.RunAsync(start, TimeSpan.FromSeconds(10), ct);
-        _actionResults[action.Id] = result.ExitCode == 0 ? "Routing requested" : "Routing request failed";
+        Invalidate();
+        if (actionId is not null)
+            _actionResults[actionId] = result.ExitCode == 0 ? "Routing requested" : "Routing request failed";
         return new(result.ExitCode == 0, result.ExitCode == 0 ? null : "The application routing request failed");
+    }
+
+    private async Task<DeckResult> RouteMixerApplication(string id, string? output, string? widget, string? deviceId,
+        CancellationToken ct)
+    {
+        var config = _config.Get();
+        var mixer = PanelWidgets.Find(config, deviceId, widget, "audio-mixer");
+        if (mixer?.Bool("routeOutput") != true)
+            return new(false, "Application output selection is off");
+
+        // Resolve the opaque mixer row against current sessions. The phone never supplies the process target.
+        var audio = _native.Audio();
+        var app = ByApplication(audio).Sessions.FirstOrDefault(s => s.Id == id && s.Active && s.Pid > 0);
+        // one app (text, as saved before) or several ticked in Settings (a list); none = all
+        var filters = (mixer.Opt("application") is { ValueKind: System.Text.Json.JsonValueKind.Array } list ? list.EnumerateArray() : [])
+            .Where(e => e.ValueKind == System.Text.Json.JsonValueKind.String).Select(e => e.GetString()!)
+            .Concat([mixer.Str("application")]).Where(f => !string.IsNullOrEmpty(f)).ToList();
+        if (app is null || (filters.Count > 0 && !filters.Any(f => app.Name.Contains(f, StringComparison.OrdinalIgnoreCase)
+            || app.ProcessName?.Contains(f, StringComparison.OrdinalIgnoreCase) == true)))
+            return new(false, "The application is not playing any audio right now");
+
+        var target = _native.CanRouteApplications
+            ? (string.IsNullOrWhiteSpace(app.ProcessName) ? app.Name : app.ProcessName)
+            : app.Pid.ToString(CultureInfo.InvariantCulture);
+        return await RouteAudio(target, output, ct, audio: audio);
     }
 
     internal static bool MixerParameter(string name) => Regex.IsMatch(name,
@@ -119,6 +169,7 @@ public sealed partial class ControlDeck
         }
         if (action.Kind == "workflow" && ToolProcess.Find("gh") is null) { available = false; state = "Install GitHub CLI"; }
         if (action.Kind == "playlist" && string.IsNullOrWhiteSpace(_config.Get().Controls.SpotifyClientId) && string.IsNullOrWhiteSpace(_config.Get().Controls.SpotifyToken)) { available = false; state = "Connect Spotify in desktop settings"; }
+        if (action.Kind == "plex-playlist" && (string.IsNullOrWhiteSpace(_config.Get().Controls.PlexUrl) || string.IsNullOrWhiteSpace(_config.Get().Controls.PlexToken))) { available = false; state = "Connect Plex in desktop settings"; }
         if (action.Kind == "midi" && (!int.TryParse(action.Device, out var midiPort) || !_midi.Any(p => p.Id == midiPort.ToString()))) { available = false; state = "MIDI port unavailable"; }
         if (action.Kind is "app" or "project" or "shortcut" or "focus")
         {
@@ -126,8 +177,9 @@ public sealed partial class ControlDeck
             available = shortcut is not null; state = shortcut is null ? "Shortcut is missing" : ShortcutRunning(shortcut) ? "Running" : "Ready";
         }
         if (action.Kind is "mixer" or "mixer-mute") { state = MixerValue(action); available = state is not null; state ??= "Mixer is not connected"; }
-        if (action.Kind == "audio-route" && (string.IsNullOrWhiteSpace(_config.Get().Controls.MixerExecutable) || !File.Exists(_config.Get().Controls.MixerExecutable)))
-        { available = false; state = "Configure SoundVolumeView"; }
+        if (action.Kind == "audio-route" && !_native.CanRouteApplications
+            && (!OperatingSystem.IsWindows() || string.IsNullOrWhiteSpace(_config.Get().Controls.MixerExecutable) || !File.Exists(_config.Get().Controls.MixerExecutable)))
+        { available = false; state = OperatingSystem.IsWindows() ? "Configure SoundVolumeView" : OperatingSystem.IsLinux() ? "Needs pactl and a sound server" : "Unavailable"; }
         var rev = action.Kind == "radio"
             ? RadioLogoCache.CacheKey(action, _config.Get().Controls.AllowOnlineRadioLogos)[..12]
             : null;

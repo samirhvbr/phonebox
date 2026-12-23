@@ -11,6 +11,7 @@
   <a href="README.it.md">Italiano</a> ·
   <a href="README.pt.md">Português</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="README.ro.md">Română</a> ·
   <a href="README.nl.md">Nederlands</a> ·
   <a href="README.pl.md">Polski</a> ·
   <a href="README.ru.md">Русский</a> ·
@@ -25,6 +26,7 @@
   <a href="README.hi.md">हिन्दी</a> ·
   <a href="README.cs.md">Čeština</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.zh-Hant.md">中文（繁體）</a>
 </p>
 
@@ -49,7 +51,7 @@ Windows, Linux ve macOS. Root, PhoneBox hesabı veya bulut hizmeti gerekmez.</p>
 <p align="center"><img src="hero-0.6.png" width="900" alt="Otomasyon, ana sayfa ve planlayıcı sayfalarını gösteren üç telefonda PhoneBox"><br>
 <sub>Demo verileriyle örnek düzenler.</sub></p>
 
-PhoneBox, tam ekran bir **Android uygulamasını** küçük bir **masaüstü ajanıyla** eşleştirir. Tarayıcı tabanlı görsel düzenleyicide panelinizi oluşturun: **124 widget**, **30 şablon**, çoklu sayfalar ve canlı önizleme. Birden fazla telefonu kendi düzenleriyle bağlayın veya tek bir telefonu eşleştirilmiş bilgisayarlar arasında değiştirin.
+PhoneBox, tam ekran bir **Android uygulamasını** küçük bir **masaüstü ajanıyla** eşleştirir. Tarayıcı tabanlı görsel düzenleyicide panelinizi oluşturun: **140+ widget**, **31 şablon**, çoklu sayfalar ve canlı önizleme. Birden fazla telefonu kendi düzenleriyle bağlayın veya tek bir telefonu eşleştirilmiş bilgisayarlar arasında değiştirin.
 
 ## Neler yapabilirsiniz?
 
@@ -58,7 +60,7 @@ PhoneBox, tam ekran bir **Android uygulamasını** küçük bir **masaüstü aja
 | **PC izleme** | CPU, GPU, RAM, diskler, ağ ve ping; grafikler, GPU detayları ve işlem kontrolleri |
 | **Yapay zekâ kodlama** | Claude, Codex ve Antigravity kotaları, sıfırlama süreleri ve tüketim tahminleri; yerel Claude Code ve Codex oturumları; GitHub incelemeleri ve CI durumu |
 | **Dokunmatik kontroller** | Uygulama ve URL kısayolları, tuş kombinasyonları ve makrolar; [Control Deck](CONTROL-DECK.md) üzerinden uygulama sesi, mikrofon, medya, OBS ve sistem kontrolleri |
-| **Günlük kullanım** | Şimdi Oynatılıyor, internet radyosu, saatler, hava durumu, takvimler, notlar, kontrol listeleri, pomodoro ve zamanlayıcılar |
+| **Günlük kullanım** | Şimdi çalıyor, internet radyosu, saatler, hava durumu, takvimler, notlar, kontrol listeleri, pomodoro ve zamanlayıcılar |
 | **Otomasyon** | Webhook değerleri ve bildirimler, Home Assistant kontrolleri ve bilgisayardaki etkinliğe tepki veren kurallar |
 
 Model, zamanlama ve token ayrıntıları için bir yapay zekâ oturumuna dokunun. Telefondan **İzin ver** veya **Reddet** yanıtı vermek için Claude Code izin istemlerini etkinleştirin. İsteğe bağlı [CodexBar entegrasyonu](GUIDE.md#widgets) kota sağlayıcıları ve maliyet özeti ekler.
@@ -86,7 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
 
 Kurulum en son sürümü indirir, SHA-256 sağlama toplamını doğrular, eksik bağımlılıkları ve oturum açılışında başlatmayı sunar ve <http://127.0.0.1:8765> adresinde ayarları açar. Android uygulamasını USB üzerinden de yükleyebilir. Ayarları ve eşleştirmeleri koruyarak güncellemek veya onarmak için kurulumu tekrar çalıştırabilirsiniz.
 
-> **Windows imzalama:** SignPath Foundation başvurusu beklemedeyken sürüm ajanları şu anda imzasızdır. SmartScreen veya antivirüs yazılımları uyarı verebilir. Bkz. [kod imzalama politikası](#kod-imzalama-politikası) ve [kurulum uyarıları](SETUP.md#quick-start). USB hata ayıklamaya yalnızca güvendiğiniz bilgisayarlarda izin verin.
+> **Windows imzalama:** sürüm ajanları henüz imzasızdır: SignPath Foundation PhoneBox'ı kabul etti ve test imzalama çalışıyor; sürümler, Foundation'ın sürüm sertifikası verilince imzalanacak. SmartScreen veya antivirüs yazılımları uyarı verebilir. Bkz. [kod imzalama politikası](#kod-imzalama-politikası) ve [kurulum uyarıları](SETUP.md#quick-start). USB hata ayıklamaya yalnızca güvendiğiniz bilgisayarlarda izin verin.
 
 Çalıştırmadan önce betikleri inceleyin: [Windows](../setup.ps1) · [Linux/macOS](../setup.sh).
 [Kurulum kılavuzu](SETUP.md) seçenekleri, bağımlılıkları, kurulum yollarını, sorun gidermeyi ve kaldırmayı kapsar.
@@ -113,7 +115,7 @@ Home, System, AI quotas, Sessions, Music, Planner, Automation veya Control Deck 
 | Ana Sayfa | Yapay zekâ oturumları |
 |---|---|
 | ![Saat, hava durumu, medya ve PC metrikleri](screenshots/home.png) | ![Kodlama oturumları ve GitHub etkinliği](screenshots/work.png) |
-| **Sistem** | **Düzen düzenleyici** |
+| **Sistem** | **Yerleşim düzenleyici** |
 | ![CPU, GPU, bellek ve ağ grafikleri](screenshots/system.png) | ![Görsel düzenleyicide sayfalar ve widget ayarları](screenshots/settings-editor.png) |
 
 Ekran görüntüleri demo verileri kullanır. [Şablon galerisi ve widget'lara göz atın](GUIDE.md#pages--templates).
@@ -162,7 +164,7 @@ python tools/demo-server.py
 
 Ücretsiz kod imzalama [SignPath.io](https://about.signpath.io/) tarafından, sertifika ise [SignPath Foundation](https://signpath.org/) tarafından sağlanmaktadır.
 
-- **Windows ajanı:** SignPath Foundation başvurusu beklemededir; onaylanana kadar sürümler imzasızdır.
+- **Windows ajanı:** SignPath Foundation projeyi kabul etti ve test imzalı bir derleme başarılı oldu; sürümler, Foundation'ın sürüm sertifikası verilene kadar imzasız kalır.
 - **Android uygulaması:** Sürüm APK'ları SignPath'ten bağımsız olarak projenin kendi imzalama anahtarını kullanır.
 - **Ekip rolleri:** Commit, inceleme ve imzalama onaylayıcısı: [ersinkoc](https://github.com/ersinkoc).
 - **Gizlilik:** Bkz. [gizlilik politikası](../PRIVACY.md).

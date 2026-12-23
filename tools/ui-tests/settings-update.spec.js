@@ -2,21 +2,21 @@ const { test, expect } = require('@playwright/test');
 
 // A waiting update shows in the settings page's header, seen from every section: the Updates card is far down
 // General, so an update used to go unnoticed. The button runs the same update as the card's "Update now".
-async function open(page, status) {
+async function open(page, status, installed = true, managedBy = null) {
   await page.goto('/settings/#shortcuts');
   await expect(page.locator('#save')).toBeVisible();
-  await page.evaluate((st) => {
+  await page.evaluate(([st, installed, managedBy]) => {
     const original = window.fetch;
     window.applied = 0;
     window.updateStatus = st;
     window.fetch = (url, options) => {
       const path = String(url);
-      if (path === '/api/update') return Promise.resolve(Response.json({ status: window.updateStatus, auto: true, installed: true }));
+      if (path === '/api/update') return Promise.resolve(Response.json({ status: window.updateStatus, auto: true, installed, managedBy }));
       if (path === '/api/update/apply') { window.applied++; return Promise.resolve(Response.json({ ok: true })); }
       return original(url, options);
     };
     return loadInfo();
-  }, status);
+  }, [status, installed, managedBy]);
   return page.locator('#updTop');
 }
 const status = (over) => ({ agentVersion: '0.9.22', appVersion: '0.9.22', latest: '0.9.23', agentUpdate: false, appUpdate: false,
@@ -53,4 +53,94 @@ test('while the update runs the button says so and cannot be pressed again', asy
   const top = await open(page, status({ agentUpdate: true, state: 'updating agent' }));
   await expect(top).toHaveText('Updating…');
   await expect(top).toBeDisabled();
+});
+
+test('a copy outside the installed folder gets no update button for itself, only for the phone app', async ({ page }) => {
+  // it never updates itself (#497): a button would do nothing; the Updates card says why instead
+  const top = await open(page, status({ agentUpdate: true }), false);
+  await expect(top).toBeHidden();
+  await expect(page.locator('#updApply')).toBeHidden();
+  await expect(page.locator('#updInfo')).toContainText('not the installed copy');
+  await page.evaluate(() => { window.updateStatus = { ...window.updateStatus, appUpdate: true }; return loadInfo(); });
+  await expect(top).toBeVisible();
+  await expect(top).not.toHaveAttribute('title', /Agent:/);
+});
+
+test('a packaged agent leaves its update to the package manager and says so where the button would be', async ({ page }) => {
+  // #1934: a .deb, .rpm or AUR install never replaces its own files, wherever it runs from
+  const top = await open(page, status({ agentUpdate: true }), false, 'apt');
+  await expect(top).toBeHidden();
+  await page.goto('/settings/#general'); // the Updates card; same document
+  await expect(page.locator('#updApply')).toBeHidden();
+  await expect(page.locator('#updManaged')).toBeVisible();
+  await expect(page.locator('#updManaged')).toHaveText('PhoneBox 0.9.23 is out. Update it with your package manager.');
+  await expect(page.locator('#updInfo')).toContainText('0.9.22 → 0.9.23');
+  await expect(page.locator('#updInfo')).not.toContainText('not the installed copy');
+});
+
+test('a packaged agent still updates the phone app itself', async ({ page }) => {
+  const top = await open(page, status({ agentUpdate: true, appUpdate: true }), false, 'unknown');
+  await expect(top).toBeVisible();
+  await expect(top).not.toHaveAttribute('title', /Agent:/);
+  await page.goto('/settings/#general');
+  await expect(page.locator('#updApply')).toBeVisible();
+  await expect(page.locator('#updManaged')).toBeVisible();
+});
+
+test('a packaged agent that is up to date shows no package manager note', async ({ page }) => {
+  await open(page, status({ latest: '0.9.22' }), false, 'pacman');
+  await page.goto('/settings/#general');
+  await expect(page.locator('#updManaged')).toBeHidden();
+  await expect(page.locator('#updInfo')).not.toContainText('not the installed copy');
+});
+
+test('an update that could not install says why, on whichever section the button was pressed', async ({ page }) => {
+  const top = await open(page, status({ appUpdate: true }));
+  await page.evaluate(() => { window.updateStatus.error = 'The phone app was not updated.'; });
+  await top.click();
+  await expect(page.locator('#toast')).toContainText('The phone app was not updated.', { timeout: 10_000 });
+});
+
+test('a retry that is still running does not show the earlier failure', async ({ page }) => {
+  // apply answers before the install is done, and the agent keeps the old error until the retry succeeds
+  const top = await open(page, status({ appUpdate: true, error: 'The earlier failure.' }));
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.polls = 0;
+    window.toasts = [];
+    new MutationObserver(() => window.toasts.push(document.getElementById('toast').textContent))
+      .observe(document.getElementById('toast'), { childList: true, characterData: true, subtree: true });
+    window.fetch = (url, options) => {
+      if (String(url) === '/api/update') {
+        const done = ++window.polls > 5;
+        window.updateStatus = { ...window.updateStatus, state: done ? 'idle' : 'installing the phone app', error: done ? null : 'The earlier failure.' };
+      }
+      return original(url, options);
+    };
+  });
+  await top.click();
+  // the first answer after the run is over, and the page's refresh behind it
+  await expect.poll(() => page.evaluate(() => window.polls), { timeout: 20_000 }).toBeGreaterThan(6);
+  expect(await page.evaluate(() => window.toasts)).not.toContain('The earlier failure.');
+  await expect(top).toBeEnabled();
+});
+
+test('a run longer than a minute still ends with its error', async ({ page }) => {
+  // the APK download alone may take up to five minutes; a fixed number of polls would give up before it is done
+  await page.clock.install();
+  const top = await open(page, status({ appUpdate: true }));
+  await page.evaluate(() => {
+    const original = window.fetch;
+    window.polls = 0;
+    window.fetch = (url, options) => {
+      if (String(url) === '/api/update') {
+        const done = ++window.polls > 90;
+        window.updateStatus = { ...window.updateStatus, state: done ? 'idle' : 'updating phone app', error: done ? 'The late failure.' : null };
+      }
+      return original(url, options);
+    };
+  });
+  await top.click();
+  await page.clock.runFor(100_000);
+  await expect(page.locator('#toast')).toContainText('The late failure.');
 });

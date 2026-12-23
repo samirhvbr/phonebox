@@ -158,3 +158,115 @@ test('typing and Escape inside Note editor do not trigger global shortcuts and s
   await page.getByRole('button', { name: 'Save' }).click();
   await expect(page.locator('.note-t').nth(0)).toHaveText('first updated again');
 });
+
+// #1110: in the app's full screen the keyboard covers the lower part of the page without making it shorter, so the
+// editor sits at the top, and on a landscape phone it is compact enough to stay above a keyboard that takes about half
+for (const { label, viewport, bottom } of [
+  { label: 'a landscape phone', viewport: { width: 780, height: 360 }, bottom: 160 },
+  { label: 'a portrait phone', viewport: { width: 360, height: 740 }, bottom: 360 },
+]) {
+  test(`the note editor stays above the keyboard on ${label}`, async ({ page }) => {
+    await page.setViewportSize(viewport);
+    const ta = await openNote(page);
+    const card = await page.locator('.note-card').boundingBox();
+    expect(card.y).toBeLessThanOrEqual(16);
+    expect(card.y + card.height).toBeLessThanOrEqual(bottom);
+    const save = await page.getByRole('button', { name: 'Save' }).boundingBox();
+    expect(save.y + save.height).toBeLessThanOrEqual(bottom);
+    const box = await ta.boundingBox();
+    expect(box.height).toBeGreaterThanOrEqual(60); // still room for three lines
+    await ta.fill('typed above the keyboard');
+    await page.getByRole('button', { name: 'Save' }).click();
+    await expect(page.locator('.note-t')).toHaveText('typed above the keyboard');
+  });
+}
+
+test('closing the note editor leaves no viewport listener behind', async ({ page }) => {
+  await openNote(page);
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  const live = await page.evaluate(() => {
+    const vv = window.visualViewport;
+    let n = 0;
+    const add = vv.addEventListener.bind(vv), remove = vv.removeEventListener.bind(vv);
+    vv.addEventListener = (type, fn, o) => { if (type === 'resize') n++; return add(type, fn, o); };
+    vv.removeEventListener = (type, fn, o) => { if (type === 'resize') n--; return remove(type, fn, o); };
+    window.liveResize = () => n;
+    return n;
+  });
+  expect(live).toBe(0);
+  for (let i = 0; i < 3; i++) {
+    await page.locator('.note-t').click();
+    await expect(page.locator('.note-ta')).toBeVisible();
+    await page.getByRole('button', { name: 'Cancel' }).click();
+  }
+  await page.locator('.note-t').click();
+  await page.locator('.note-edit').click({ position: { x: 5, y: 300 } }); // the backdrop
+  await expect(page.locator('.note-edit')).toHaveCount(0);
+  await page.locator('.note-t').click();
+  await expect(page.locator('.note-ta')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.note-edit')).toHaveCount(0);
+  expect(await page.evaluate(() => window.liveResize())).toBe(0);
+});
+
+
+test('note cache writes update the offline warning on failure and recovery', async ({ page }) => {
+  const ta = await openNote(page);
+  await page.evaluate(() => {
+    const set = Storage.prototype.setItem;
+    window.blockCfg = true;
+    Storage.prototype.setItem = function(key, value) {
+      if (key === 'cfg' && window.blockCfg) throw new DOMException('Full', 'QuotaExceededError');
+      return set.call(this, key, value);
+    };
+  });
+  await ta.fill('uncached');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('.note-t')).toHaveText('uncached');
+  await expect(page.locator('#configCacheWarning')).toBeVisible();
+  await page.evaluate(() => { window.blockCfg = false; });
+  await page.locator('.note-t').click();
+  await ta.fill('cached');
+  await page.getByRole('button', { name: 'Save' }).click();
+  await expect(page.locator('.note-t')).toHaveText('cached');
+  await expect(page.locator('#configCacheWarning')).toBeHidden();
+  expect(await page.evaluate(async () => (await import('/panel/main.js')).store.get('cfg').pages[0].widgets[0].options.text)).toBe('cached');
+});
+
+test('a config read started during a note save cannot revert the acknowledged text', async ({ page }) => {
+  const ta = await openNote(page);
+  await ta.fill('committed');
+  await page.evaluate(async () => {
+    const panel = await import('/panel/main.js');
+    const original = window.fetch;
+    const old = JSON.stringify({ version: panel.cfgVersion, config: panel.cfg });
+    let ack, stale;
+    window.fetch = (url, ...args) => {
+      if (String(url).includes('/note?')) return new Promise(resolve => { ack = resolve; });
+      if (String(url).endsWith('/config')) return new Promise(resolve => { stale = resolve; });
+      return original(url, ...args);
+    };
+    window.finishSave = async () => {
+      const fresh = panel.loadConfig();
+      const current = JSON.parse(old);
+      current.version = 'committed';
+      current.config.pages[0].widgets[0].options.text = 'committed';
+      stale(Response.json(current));
+      await fresh;
+      const late = panel.loadConfig();
+      const reply = stale;
+      ack(Response.json({ version: current.version }));
+      window.finishRead = async () => {
+        reply(Response.json(JSON.parse(old)));
+        await late;
+        stale(Response.json(current));
+        window.fetch = original;
+        return [panel.cfg, panel.store.get('cfg')].map(c => c.pages[0].widgets[0].options.text);
+      };
+    };
+  });
+  await page.getByRole('button', { name: 'Save' }).click();
+  await page.evaluate(() => window.finishSave());
+  await expect(ta).toBeHidden();
+  expect(await page.evaluate(() => window.finishRead())).toEqual(['committed', 'committed']);
+});

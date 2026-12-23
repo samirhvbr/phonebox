@@ -86,6 +86,10 @@ dotnet run --project agent/PhoneBox.Agent -f net10.0-windows10.0.19041.0
 ```
 
 
+On macOS or Linux, `./scripts/build.sh` turns a checkout into ready-to-run files in `dist/`: a `.dmg` (PhoneBox.app) on a Mac,
+a `.tar.gz` holding one executable on Linux. Pass a target (`osx-arm64`, `osx-x64`, `linux-x64`, `linux-arm64`) or `all`.
+The Windows `.exe` is built with `build.ps1` on Windows.
+
 On Linux or macOS, run the agent with `dotnet run --project agent/PhoneBox.Agent -f net10.0` and build the APK
 with `cd android && ./gradlew assembleDebug`. On Windows, the explicit `-f` selects one of the project's two
 target frameworks. Set `ANDROID_HOME` or `android/local.properties` (`sdk.dir`) to the Android SDK location.
@@ -116,13 +120,40 @@ The panel is plain ES modules: [`main.js`](../android/app/src/main/assets/www/ma
 from the agent) and the widgets in [`widgets/`](../android/app/src/main/assets/www/widgets). A widget is a
 `{ needs, create(box, ctx) → { update(kind) } }` entry in the `W` registry, plus its styles in `style.css` and its catalogue entry
 (name, size, options) in [`widgets.json`](../agent/PhoneBox.Agent/widgets.json), which drives the settings editor.
+The Numpad is the pilot of a folder per widget family ([#2261](https://github.com/ersinkoc/phonebox/issues/2261)):
+[`widgets/numpad/`](../android/app/src/main/assets/www/widgets/numpad) holds `widget.js` (with its `icon`), `widget.css` and
+`widget.json`, a list with the family's catalogue entries. `widgets.json` keeps the order: `{"type": "numpad", "folder":
+"numpad"}` stands where the entry goes. The agent (`Catalog.cs`) and the Python tools (`tools/widget_catalog.py`) put the
+entries in; the demo mock stays in `tools/pages/demo.js`. Other widgets stay as they are until the pilot is judged.
 Templates live in [`templates.json`](../agent/PhoneBox.Agent/templates.json).
+
+### Orientation layout compatibility
+
+Pages keep one widget collection. Each widget's top-level `x/y/w/h` is its landscape position and `upright`
+optionally stores its portrait position. A page's `upright: true` enables its custom portrait layout when at least one
+widget has an upright position. `landscapeHidden: true` leaves a widget off landscape. Both layouts share widget
+options and shortcut IDs.
+
+There is no one-time rewrite. An existing page without the new visibility flag retains its previous landscape and automatic
+portrait arrangements, including when the device is locked to portrait or follows its display. Older custom
+portrait layouts keep their places. Both layouts travel through page and settings import/export and backups.
+Missing or invalid values leave the existing layout rules in effect. Older apps ignore `landscapeHidden` and can
+show an upright-only widget on both screens. The editor keeps a free landscape position at the widget's saved size
+when possible, falling back to the top-left corner when no spot fits.
 
 ### Isolated agent runs
 
 To check a development agent beside an installed one, run it with an isolated settings file and port, for example
 `PhoneBoxAgent.exe --config "D:\test folder\config.json" --port 18765`. Settings and browser checks use
-`http://127.0.0.1:18765/`; restarts preserve these arguments. The ordinary port remains 8765. Set `deviceSerial`
+`http://127.0.0.1:18765/`; restarts preserve these arguments. `--port` wins over the port saved in the settings
+(`"port"`, 8765 by default), gives the agent an instance lock of its own (`--port 8765` too: with the installed agent
+on 8765 it then stops, port taken, so use a free port), and never moves the AI agents' hooks: only the installed agent
+moves them, when it starts on another port than before, in the files whose hooks post to one of its earlier ports. A
+file whose hooks post only to the development agent's port stays as it is unless the installed agent once ran on that
+port too: give the development agent a port the installed one never used. Until the installed agent has started once
+and noted its port (`last-port` beside the settings), it counts 8765 as an earlier port, since agents from before the
+port setting always ran there, so do not use 8765 for a development agent. Pressing Install for a hook kind in either
+agent's settings points that kind's hooks at that agent's port. Set `deviceSerial`
 explicitly in the test settings (an unmatched serial disables USB attachment) and turn off automatic updates.
 USB clients still use phone port 8765; do not assign the same phone to two agents at once.
 
@@ -141,6 +172,14 @@ The Android panel and desktop editor load the same `assets/www/i18n.js` and
 template, and editor captions, and `tp()` for panel labels indexed by their
 English text. Preserve placeholders, HTML tags, paths, and protocol identifiers.
 Widget positions are measured from the left in both left-to-right and right-to-left interfaces.
+
+Settings › System › Translations finds the texts a language has not translated or translates in more than one way,
+and corrects them. Its export is `{ language: { entry: text } }`, entries keyed as the settings save them: dictionary
+keys as they are, catalog and panel entries as `tc:` and `tp:` followed by their English text. To turn an export into a
+pull request, run `node tools/merge-translations.js phonebox-translations.json`: it changes each translation where it
+is written (`i18n.js` or a `locale-*.js` file), adds the missing ones to a `locale-*.js` file, and lists those it cannot
+merge. A text that can be read two ways gets a context note in `assets/www/translation-notes.js`, keyed by entry
+(`tc:Clock` and `tp:Clock` apart); the settings page shows it under the text.
 
 Each locale also has Android pairing strings in `res/values-*/strings.xml`, a
 Windows `TrayStrings.<culture>.resx`, and a localized README. After adding a

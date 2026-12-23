@@ -60,7 +60,7 @@ public class KeySenderTests
     [Theory]
     [InlineData("numpad10")]
     [InlineData("numpad")]
-    [InlineData("numlock")]
+    [InlineData("numpadlock")]
     [InlineData("kp_banana")]
     public void UnknownNumpadNamesAreRejected(string spec) => Assert.Throws<ArgumentException>(() => KeySender.Parse(spec));
 
@@ -73,6 +73,7 @@ public class KeySenderTests
     [InlineData("numpaddecimal", 0x6E, false)]
     [InlineData("numpaddivide", 0x6F, true)]
     [InlineData("numpadenter", 0x0D, true)]  // VK_RETURN, told apart from the main Enter only by the extended flag
+    [InlineData("numlock", 0x90, true)]      // the Numpad widget's Num Lock (#909), extended as the keyboard sends it
     [InlineData("enter", 0x0D, false)]
     [InlineData("3", 0x33, false)]           // the number row stays the number row
     public void WindowsKeypadCodes(string key, int vk, bool extended)
@@ -80,4 +81,31 @@ public class KeySenderTests
         Assert.Equal(vk, KeySender.WinVk(key));
         Assert.Equal(extended, KeySender.WinExtended(key));
     }
+
+#if !WINDOWS
+    // names from ydotool 0.1.x's tables: it reads an unknown name as its first letter, so "leftctrl" would press L
+    [Theory]
+    [InlineData("ctrl+shift+m", "ctrl+shift+m")]
+    [InlineData("win+period", "super+.")]
+    [InlineData("enter", "enter")]
+    [InlineData("ctrl+]", "ctrl+]")]
+    [InlineData("alt+f4", "alt+f4")]
+    [InlineData("ctrl+space", "ctrl+ ")]
+    [InlineData("printscreen", "sysrq")]
+    public void YdotoolUsesItsOwnKeyNames(string spec, string expected) => Assert.Equal(expected, KeySender.YdotoolCombo(KeySender.Parse(spec)[0]));
+
+    [Theory]
+    [InlineData("next")]
+    [InlineData("ctrl+alt+numpad3")]
+    [InlineData("f13")]
+    [InlineData("volumeup")]
+    public void YdotoolIsSkippedForKeysItCannotName(string spec) => Assert.Null(KeySender.YdotoolCombo(KeySender.Parse(spec)[0]));
+
+    [Theory]
+    [InlineData("Hello, world!", true)]
+    [InlineData("a\tb\nc ~{}|", true)]
+    [InlineData("café", false)]
+    [InlineData("🦊", false)]
+    public void YdotoolTypesOnlyWhatItCanTypeInFull(string text, bool ok) => Assert.Equal(ok, KeySender.YdotoolCanType(text));
+#endif
 }

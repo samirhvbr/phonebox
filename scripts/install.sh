@@ -120,6 +120,7 @@ EOF
     echo "==> Adding a launchd agent (starts at login)"
     plist="$HOME/Library/LaunchAgents/net.oxog.phonebox.agent.plist"
     mkdir -p "$(dirname "$plist")"
+    rm -f "$(dirname "$plist")/net.oxog.phonebox.app.plist"   # PhoneBox.app's "Start at Login": this agent replaces it
     cat > "$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -168,4 +169,10 @@ if [ "$apk" = 1 ]; then
   fi
 fi
 
-echo "PhoneBox is running. Settings: http://127.0.0.1:8765"
+# its port: the one saved in its settings (#682), 8765 unless changed under Settings › System › Local port
+port=8765
+if "$app/PhoneBoxAgent" --print-install-dir --write-port "$tmp/port" >/dev/null 2>&1 && [ -f "$tmp/port" ]; then
+  saved="$(sed -n 's/^saved=\([0-9][0-9]*\)$/\1/p' "$tmp/port")"
+  [ -z "$saved" ] || port="$saved"
+fi
+echo "PhoneBox is running. Settings: http://127.0.0.1:$port"

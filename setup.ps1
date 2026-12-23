@@ -12,13 +12,16 @@
     & ([scriptblock]::Create((irm https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.ps1))) -NoPhone
 
   What it does, asking first before anything outside the PhoneBox folders:
-    1. Checks this PC (Windows 10/11, x64) and finds the latest PhoneBox release.
+    1. Checks this PC (Windows 10/11 x64 or Windows 11 ARM64) and finds the latest PhoneBox release.
     2. Downloads the agent and checks its SHA-256 checksum (and its build provenance when the GitHub CLI is signed in).
     3. Installs adb (Android platform tools) when it is missing: with winget, or from Google's download.
     4. Installs the agent to %LOCALAPPDATA%\PhoneBox\app. Settings in %APPDATA%\PhoneBox are kept.
     5. Adds a Start Menu shortcut, optionally starts PhoneBox with Windows, puts the app on a phone connected over USB, starts the agent and opens its settings.
 
   Running it again updates PhoneBox or repairs the installation.
+
+  PhoneBox's settings page and local API use port 8765 on this computer, or the port saved in its settings. When
+  another program has that port, setup says which one and offers a free port.
 
 .PARAMETER Yes
   Answer every question with its default: for unattended runs.
@@ -32,6 +35,9 @@
   Install only; do not start the agent.
 .PARAMETER Version
   Install this release (for example 0.9.8) instead of the latest.
+.PARAMETER Port
+  The local port of the settings page and the local API (1024-65535, not one browsers refuse such as 6000), saved in
+  the settings, instead of the saved one (8765 unless changed). Phones are not affected.
 .PARAMETER DryRun
   Download and check everything, show what would happen, and change nothing.
 .PARAMETER AllowAdministrator
@@ -44,13 +50,19 @@ param(
     [switch]$NoAutostart,
     [switch]$NoStart,
     [string]$Version,
+    [int]$Port,
     [switch]$DryRun,
     [switch]$AllowAdministrator
 )
 
+# Checked here, not with [ValidateRange]: after "irm ... | iex" the parameter's default 0 fails the attribute before the script runs.
+if ($PSBoundParameters.ContainsKey('Port') -and ($Port -lt 1024 -or $Port -gt 65535)) { throw '-Port must be between 1024 and 65535.' }
+
 $Repo = 'ersinkoc/phonebox'
 $Package = 'net.oxog.phonebox.deskpanel'
-$SettingsUrl = 'http://127.0.0.1:8765'
+$DefaultPort = 8765
+# browsers open no page on these (the Fetch Standard's bad ports), so the settings page could not be reached there
+$BrowserBlockedPorts = @(1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080)
 
 function Write-Step([string]$Text) { Write-Host ''; Write-Host "==> $Text" -ForegroundColor Cyan }
 function Write-Info([string]$Text) { Write-Host "    $Text" }
@@ -201,6 +213,35 @@ function Get-PortOwner([int]$Port) {
     $null
 }
 
+# What the agent says about its local port (#682): saved, port (the saved one or -Port), and when it cannot be opened,
+# problem, program and a free port to offer. $null from an agent from before the port setting, which uses 8765, and
+# the reason as text when the agent did not answer (Smart App Control and other policies can keep it from running).
+function Get-PortInfo([string]$Agent, [string]$OutputPath, [int]$Wanted) {
+    $arguments = @('--print-install-dir', '--write-port', $OutputPath)
+    if ($Wanted) { $arguments += @('--wanted-port', "$Wanted") }
+    try { $probe = Invoke-Native $Agent $arguments } catch { return "$($_.Exception.Message)" }
+    # every agent that ran prints its install folder last
+    $last = "$($probe.Output | Select-Object -Last 1)"
+    if ($probe.Code -ne 0 -or $last -notmatch '[\\/]PhoneBox[\\/]app$') {
+        if ($last) { return $last }
+        return "exit code $($probe.Code)"
+    }
+    if (-not (Test-Path -LiteralPath $OutputPath -PathType Leaf)) { return $null }
+    $info = @{}
+    foreach ($line in Get-Content -LiteralPath $OutputPath -Encoding UTF8) {
+        $pair = $line -split '=', 2
+        if ($pair.Count -eq 2) { $info[$pair[0]] = $pair[1] }
+    }
+    $info
+}
+
+# Saves the local port in the settings, as Settings > System > Local port does; the error, or $null.
+function Save-Port([string]$Agent, [int]$Port) {
+    try { $save = Invoke-Native $Agent @('--print-install-dir', '--save-port', "$Port") } catch { return "$($_.Exception.Message)" }
+    if ($save.Code -ne 0) { return "$($save.Output | Select-Object -Last 1)" }
+    $null
+}
+
 function Get-Devices([string]$Adb) {
     foreach ($line in (Invoke-Native $Adb @('devices')).Output) {
         # "<serial><TAB><state>"; the header and adb's "daemon started" lines have no tab
@@ -220,11 +261,21 @@ function Show-PhoneHelp {
 }
 
 # Waits for exactly one authorised phone; returns its serial, or $null to skip.
-function Select-Phone([string]$Adb) {
+function Select-Phone([string]$Adb, [string[]]$Ignored) {
     [void](Invoke-Native $Adb @('start-server'))
     $wanted = $Serial
     while ($true) {
+        if ($wanted -and $Ignored -ccontains $wanted) {
+            Write-Caution "$wanted is in PhoneBox's ignored USB device list. Skipping the phone app."
+            return $null
+        }
         $devices = @(Get-Devices $Adb)
+        $available = @($devices | Where-Object { $Ignored -cnotcontains $_.Serial })
+        if ($devices.Count -gt 0 -and $available.Count -eq 0) {
+            Write-Caution 'All attached devices are ignored. Skipping the phone app.'
+            return $null
+        }
+        $devices = $available
         if ($wanted) { $devices = @($devices | Where-Object { $_.Serial -eq $wanted }) }
         # only phones on a cable are picked automatically, not emulators or wireless-debugging connections
         $ready = @($devices | Where-Object { $_.State -eq 'device' -and ($wanted -or ($_.Serial -notmatch '^emulator-|:|\._tcp')) })
@@ -252,6 +303,20 @@ function Select-Phone([string]$Adb) {
         if ($answer -eq 's' -or $answer -eq 'skip') { return $null }
         [void](Invoke-Native $Adb @('reconnect', 'offline'))
     }
+}
+
+function Get-UsbInstallPolicy([string]$Agent, [string]$OutputPath) {
+    try {
+        $probe = Invoke-Native $Agent @('--print-install-dir', '--write-ignored-usb', $OutputPath)
+        if ($probe.Code -ne 0) { return $null }
+        if (Test-Path -LiteralPath $OutputPath -PathType Leaf) {
+            return [pscustomobject]@{ Ignored = @(Get-Content -LiteralPath $OutputPath -Encoding UTF8 -ErrorAction Stop) }
+        }
+        # Legacy agents cannot validate an existing configuration.
+        $config = Join-Path $env:APPDATA 'PhoneBox\config.json'
+        if (Test-Path -LiteralPath $config -ErrorAction Stop) { return $null }
+    } catch { return $null }
+    [pscustomobject]@{ Ignored = @() }
 }
 
 function Install-PhoneApp([string]$Adb, [string]$Apk, [string]$Device) {
@@ -293,14 +358,17 @@ function Install-PhoneBox {
     Write-Host ''
     Write-Host 'PhoneBox setup' -ForegroundColor Cyan
     if ($DryRun) { Write-Host 'Dry run: downloads and checks everything, changes nothing.' -ForegroundColor Yellow }
+    if ($Port -in $BrowserBlockedPorts) { throw "-Port $Port is a port browsers refuse to open, so the settings page could not be reached there; choose another one." }
 
     Write-Step 'Checking this PC'
     $architecture = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    if ($architecture -eq 'ARM64') {
-        throw "There is no PhoneBox build for Windows on ARM yet: the x64 build would run, but could not update itself. Please ask for it in https://github.com/$Repo/issues."
+    $rid = switch ($architecture) {
+        'AMD64' { 'win-x64' }
+        'ARM64' { 'win-arm64' }
+        default { throw "PhoneBox needs 64-bit Windows (this PC reports $architecture)." }
     }
-    if ($architecture -ne 'AMD64') { throw "PhoneBox needs 64-bit Windows (this PC reports $architecture)." }
     $build = [Environment]::OSVersion.Version.Build
+    if ($rid -eq 'win-arm64' -and $build -lt 22000) { throw 'PhoneBox needs Windows 11 on ARM.' }
     if ($build -lt 19041) { Write-Caution "PhoneBox is built for Windows 10 version 2004 (build 19041) or later; this PC has build $build, so some parts may not work." }
     $identity = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
     if ($identity.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) -and -not $AllowAdministrator) {
@@ -314,7 +382,7 @@ function Install-PhoneBox {
     $exe = Join-Path $app 'PhoneBoxAgent.exe'
     $installed = $null
     if (Test-Path $exe) { $installed = ("$((Get-Item $exe).VersionInfo.ProductVersion)" -split '\+')[0] }
-    Write-Ok "Windows build $build, x64$(if ($installed) { ", PhoneBox $installed installed" })"
+    Write-Ok "Windows build $build, $rid$(if ($installed) { ", PhoneBox $installed installed" })"
     # Smart App Control (Windows 11) blocks programs that are neither signed nor known to Microsoft: 1 on, 2 evaluation
     $smartAppControl = 0
     try { $smartAppControl = [int](Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\CI\Policy' -ErrorAction Stop).VerifiedAndReputablePolicyState } catch { }
@@ -341,10 +409,13 @@ function Install-PhoneBox {
     New-Item -ItemType Directory -Force $temp | Out-Null
     try {
         Write-Step "Downloading PhoneBox $ver"
-        $zipName = "PhoneBoxAgent-$ver-win-x64.zip"
+        $zipName = "PhoneBoxAgent-$ver-$rid.zip"
         $sums = Join-Path $temp "SHA256SUMS-$ver.txt"
         $zip = Join-Path $temp $zipName
         try { Get-Download "$base/SHA256SUMS-$ver.txt" $sums } catch { throw "Release $ver was not found ($base). $($_.Exception.Message)" }
+        if ($rid -eq 'win-arm64' -and -not (Select-String -LiteralPath $sums -SimpleMatch $zipName -Quiet)) {
+            throw "PhoneBox $ver has no native Windows ARM64 package. See https://github.com/$Repo/blob/main/docs/SETUP.md#windows-on-arm for available options."
+        }
         Write-Info "$zipName (about 65 MB) ..."
         Get-Download "$base/$zipName" $zip
         Assert-Checksum $zip $sums
@@ -360,6 +431,58 @@ function Install-PhoneBox {
             throw "PhoneBoxAgent.exe is missing from the download: an antivirus probably removed it. See https://github.com/$Repo/issues/69 and restore it from quarantine, or add an exclusion, then run setup again."
         }
 
+        # The local port (#682): the saved one, or -Port. The running agent, stopped below for the update, does not count.
+        $portInfo = Get-PortInfo (Join-Path $extract 'PhoneBoxAgent.exe') (Join-Path $temp 'port') $Port
+        $newPort = $null   # to save once the new agent is installed
+        if ($portInfo -is [string]) {
+            # the start below explains a policy that blocks the agent; setup goes on as it did before the port setting
+            Write-Caution "The new agent did not say which port it uses ($portInfo); setup assumes $DefaultPort."
+            if ($Port -and $Port -ne $DefaultPort) { Write-Caution "-Port $Port is not saved: choose it later under Settings > System > Local port." }
+            $portInfo = $null
+        } elseif (-not $portInfo -and $Port -and $Port -ne $DefaultPort) {
+            # a release from before the port setting starts on 8765, whatever it is told
+            throw "PhoneBox $ver always uses port $DefaultPort; -Port needs a newer release."
+        }
+        if (-not $portInfo) {
+            $localPort = $DefaultPort
+            $owner = Get-PortOwner $DefaultPort
+            if ($owner -and $owner -ne 'PhoneBoxAgent' -and $owner -ne 'DeskAgent') {
+                Write-Caution "Port $DefaultPort is used by $owner. PhoneBox needs this port; close $owner or PhoneBox will not start."
+            }
+        } else {
+            $localPort = [int]$portInfo['port']
+            if ($localPort -ne [int]$portInfo['saved']) { $newPort = $localPort }
+            $problem = $portInfo['problem']
+            if (($problem -in 'in-use', 'reserved') -and $portInfo['program'] -match '^(PhoneBoxAgent|DeskAgent) \(') { $problem = $null }
+            if ($problem) {
+                Write-Step 'Local port'
+                $why = switch ($problem) {
+                    'in-use' { if ($portInfo['program']) { "is used by $($portInfo['program'])" } else { 'is used by another program' } }
+                    'reserved' { if ($portInfo['program']) { "is held by $($portInfo['program'])" } else { 'is reserved by Windows' } }
+                    'wifi' { 'is the Wi-Fi port (Settings > Wi-Fi)' }
+                    default { 'cannot be opened' }
+                }
+                if ($problem -eq 'wifi' -and $Port) { throw "Port $Port $why; choose another one with -Port." }
+                Write-Caution "Port $localPort $why."
+                $free = $portInfo['free']
+                if ($Port) {
+                    Write-Caution "PhoneBox will not start until it is free (-Port $Port)."
+                } elseif (-not $free) {
+                    Write-Caution 'No free port was found near 8765: free this one, or run setup again with -Port <port>.'
+                } elseif ($DryRun) {
+                    Write-Info "Would offer port $free instead."
+                } elseif (Read-YesNo "Use port $free for PhoneBox instead?") {
+                    $localPort = [int]$free
+                    $newPort = $localPort
+                } elseif ($problem -eq 'wifi') {
+                    Write-Caution 'PhoneBox starts, but Wi-Fi stays off until one of the two ports changes.'
+                } else {
+                    Write-Caution 'PhoneBox will not start until it is free. Run setup again to choose another port.'
+                }
+            }
+        }
+        $SettingsUrl = "http://127.0.0.1:$localPort"
+
         Write-Step 'Checking adb (needed for the USB connection to the phone)'
         $adb = Find-Adb
         if ($adb) { Write-Ok $adb }
@@ -373,13 +496,9 @@ function Install-PhoneBox {
             }
         }
 
-        $owner = Get-PortOwner 8765
-        if ($owner -and $owner -ne 'PhoneBoxAgent' -and $owner -ne 'DeskAgent') {
-            Write-Caution "Port 8765 is used by $owner. PhoneBox needs this port; close $owner or PhoneBox will not start."
-        }
-
         if ($DryRun) {
             Write-Step 'Dry run finished'
+            if ($newPort) { Write-Info "Would save port $newPort for the settings page and the local API." }
             Write-Info "Would stop the running agent and install PhoneBox $ver to $app (settings in $env:APPDATA\PhoneBox stay)."
             Write-Info 'Would add a PhoneBox shortcut to the Start Menu.'
             if (-not $NoAutostart) { Write-Info 'Would ask to start PhoneBox with Windows.' }
@@ -409,6 +528,23 @@ function Install-PhoneBox {
         }
         Remove-Item $old -Recurse -Force -ErrorAction SilentlyContinue
         Write-Ok "PhoneBox $ver installed; settings are in $env:APPDATA\PhoneBox"
+        if ($newPort) {
+            # saved by the new agent, now that the old one is stopped and cannot write its settings over it
+            $saveError = Save-Port $exe $newPort
+            if ($saveError) {
+                $localPort = [int]$portInfo['saved']
+                $SettingsUrl = "http://127.0.0.1:$localPort"
+                Write-Caution "Port $newPort was not saved: $saveError. PhoneBox stays on port $localPort."
+            } else {
+                Write-Ok "Port $newPort saved for the settings page and the local API (Settings > System > Local port)"
+                Write-Info 'Phones are not affected.'
+                if ($installed) {
+                    Write-Info 'Installed AI agent hooks follow the port when PhoneBox starts. Spotify''s redirect address contains'
+                    Write-Info 'the port: if you use Spotify, change it in your Spotify app too.'
+                    Write-Info 'The GitHub Copilot CLI bridge does not follow: set its PHONEBOX_URL yourself (docs/COPILOT-CLI.md).'
+                }
+            }
+        }
 
         $programs = [Environment]::GetFolderPath('Programs')
         if ($programs -and (Test-Path $programs)) {
@@ -457,7 +593,9 @@ function Install-PhoneBox {
             } elseif (Read-YesNo 'Install the PhoneBox app on a phone connected over USB now?') {
                 Write-Info 'USB debugging lets an allowed computer control the phone. Allow only your own computers; you can'
                 Write-Info 'revoke them under Developer options > "Revoke USB debugging authorisations".'
-                $device = Select-Phone $adb
+                $policy = Get-UsbInstallPolicy $exe (Join-Path $temp 'ignored-usb-devices')
+                $device = if ($policy) { Select-Phone $adb $policy.Ignored }
+                else { Write-Caution 'Phone app skipped: this agent could not read the USB ignore settings.' }
                 if ($device) {
                     # The phone app is optional: a failed download or checksum skips it, and the agent (already
                     # installed and stopped for the update) still starts below.
@@ -520,7 +658,11 @@ function Install-PhoneBox {
         }
 
         Write-Step 'Good to know'
-        if ($phoneDone) { Write-Info 'Keep the phone plugged in: PhoneBox wakes it and opens the panel.' }
+        if ($phoneDone) {
+            # the agent asks on this computer before it uses a phone on the cable (Settings > Phone connection > Trust)
+            Write-Info 'In the settings page that opens, click Trust for your phone. PhoneBox uses a USB phone only after that.'
+            Write-Info 'Then keep the phone plugged in: PhoneBox wakes it and opens the panel.'
+        }
         elseif (-not $NoPhone) {
             Write-Info "Phone app later: plug the phone in and use Settings > General > Install the phone app, or run setup again."
         }

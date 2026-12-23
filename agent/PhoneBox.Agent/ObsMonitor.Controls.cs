@@ -2,7 +2,16 @@ using System.Text.Json.Nodes;
 
 namespace PhoneBox.Agent;
 
-public sealed partial class ObsMonitor
+/// <summary>What happened to the OBS virtual camera when the Control Deck asked it to stop.</summary>
+public enum VirtualCameraStop { Stopped, AlreadyOff, NotConnected, Failed }
+
+/// <summary>The OBS virtual camera as the Control Deck sees it (a fake in tests).</summary>
+internal interface IVirtualCamera
+{
+    Task<VirtualCameraStop> StopVirtualCamAsync(CancellationToken ct);
+}
+
+public sealed partial class ObsMonitor : IVirtualCamera
 {
     private readonly SemaphoreSlim _deckGate = new(1, 1);
     /// <summary>A built deck and the OBS session it describes; it is served only while that session is current.</summary>
@@ -47,6 +56,14 @@ public sealed partial class ObsMonitor
         return CachedDeck(fresh: false) ?? new() { ["connected"] = false, ["loading"] = true, ["error"] = "Discovering OBS controls; waiting for OBS" };
     }
 
+    // obs-websocket's InvalidResourceState: how it answers a volume request for an input without audio
+    private const int NoAudio = 604;
+
+    // Images, colours and text are inputs too, but OBS's own mixer lists only those with audio (#2233). obs-websocket gives
+    // an input's OBS output flags as inputKindCaps, where 2 is OBS_SOURCE_AUDIO; an older one leaves them out.
+    private static bool MayHaveAudio(JsonNode? input) =>
+        input?["inputKindCaps"] is not JsonValue caps || !caps.TryGetValue<long>(out var flags) || (flags & 2) != 0;
+
     private async Task<JsonObject> BuildDeckSnapshot(CancellationToken ct)
     {
         var session = _ws;
@@ -63,12 +80,18 @@ public sealed partial class ObsMonitor
             { try { return await Request(request, args, ct); } catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; } catch { return null; } }
             var rawInputs = (await Optional("GetInputList"))?["inputs"] as JsonArray;
             var inputs = new JsonArray();
-            foreach (var input in rawInputs?.Take(64) ?? [])
+            // up to 64 inputs in the list; an older OBS is asked about at most 256, since each may turn out to have no audio
+            foreach (var input in rawInputs?.Where(MayHaveAudio).Take(256) ?? [])
             {
+                if (inputs.Count == 64) break;
                 if (!_snap.Connected || !ReferenceEquals(_ws, session)) return DisconnectedDeck();
                 var name = input?["inputName"]?.GetValue<string>(); if (string.IsNullOrEmpty(name)) continue;
                 var args = new JsonObject { ["inputName"] = name };
-                var volume = await Optional("GetInputVolume", args);
+                JsonNode? volume = null;
+                try { volume = await Request("GetInputVolume", args, ct); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+                catch (ObsRefusedException ex) when (ex.Code == NoAudio) { continue; } // an OBS older than inputKindCaps
+                catch { /* unknown: the input stays, without its volume */ }
                 var mute = await Optional("GetInputMute", new() { ["inputName"] = name });
                 inputs.Add(new JsonObject { ["id"] = name, ["name"] = name,
                     ["volume"] = volume?["inputVolumeMul"] is { } mul ? Math.Round(mul.GetValue<double>() * 100) : null,
@@ -109,6 +132,39 @@ public sealed partial class ObsMonitor
             return built ?? DisconnectedDeck();
         }
         finally { _deckGate.Release(); }
+    }
+
+    /// <summary>
+    /// Stops the OBS virtual camera for the Control Deck's "Mics off, camera off" (#387). A privacy action, so it does
+    /// not need the OBS widget's control option; it never starts a stopped camera (StopVirtualCam, not
+    /// ToggleVirtualCam) and reports plainly when the camera could not be turned off.
+    /// </summary>
+    public async Task<VirtualCameraStop> StopVirtualCamAsync(CancellationToken ct)
+    {
+        var session = _ws;
+        if (!DeckUsable() || session is null) return VirtualCameraStop.NotConnected;
+        bool? active;
+        try { active = (await Request("GetVirtualCamStatus", null, ct))?["outputActive"]?.GetValue<bool>(); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return CameraFailure(ex, session); }
+        // OBS refuses StopVirtualCam for a camera that is not running, which would read as a failure
+        if (active == false) return VirtualCameraStop.AlreadyOff;
+        try
+        {
+            await Request("StopVirtualCam", null, ct);
+            Interlocked.Exchange(ref _deckAt, 0);
+            log.LogInformation("obs: virtual camera stopped");
+            return VirtualCameraStop.Stopped;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { return CameraFailure(ex, session); }
+    }
+
+    private VirtualCameraStop CameraFailure(Exception ex, System.Net.WebSockets.ClientWebSocket session)
+    {
+        log.LogInformation("obs: the virtual camera could not be stopped: {Msg}", ex.Message);
+        // the session ended under the request: OBS went away, it did not refuse
+        return ex is IOException || !_snap.Connected || !ReferenceEquals(_ws, session) ? VirtualCameraStop.NotConnected : VirtualCameraStop.Failed;
     }
 
     private bool DeckControlAllowed() =>

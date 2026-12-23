@@ -7,6 +7,76 @@ public sealed class PairingTests
     private const long Now = 1_800_000_000_000;
 
     [Fact]
+    public void ExtraLanHostsAreNormalizedAndDeduplicated()
+    {
+        var hosts = Lan.NormalizeExtraHosts([
+            " 10.20.30.40 ",
+            "10.20.30.40",
+            "172.16.0.8",
+            "172.15.0.8",
+            "192.168.50.9",
+            "100.64.1.2",
+            "8.8.8.8",
+            "router.local",
+            "127.0.0.1",
+        ]);
+        Assert.Equal(["10.20.30.40", "172.16.0.8", "192.168.50.9", "100.64.1.2"], hosts);
+    }
+
+    [Theory]
+    [InlineData("192.168.1")]       // TryParse: 192.168.0.1
+    [InlineData("10.1")]            // 10.0.0.1
+    [InlineData("192.168.001.010")] // 192.168.1.8
+    public void AnExtraHostWithATypoIsNotTurnedIntoAnotherAddress(string typed) => Assert.Empty(Lan.NormalizeExtraHosts([typed]));
+
+    [Fact]
+    public void ExtraLanHostsComeBeforeDetectedAddresses()
+    {
+        var hosts = Lan.MergeAddresses(
+            ["192.168.1.10", "10.0.0.10"],
+            ["100.64.0.10"],
+            ["10.0.0.10", "192.168.50.20", "8.8.8.8"]);
+        Assert.Equal(["10.0.0.10", "192.168.50.20", "192.168.1.10", "100.64.0.10"], hosts);
+    }
+
+    [Fact]
+    public void MoreThanEightCandidatesKeepEightWithExtrasAndADetectedAddress()
+    {
+        string[] extras = ["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5", "10.1.0.6", "10.1.0.7", "10.1.0.8"];
+        var hosts = Lan.MergeAddresses(["192.168.1.10", "192.168.2.10"], ["100.64.0.10"], extras);
+        Assert.Equal(Lan.MaxHosts, hosts.Count);
+        Assert.Equal(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5", "10.1.0.6", "192.168.1.10", "100.64.0.10"], hosts);
+        Assert.Contains("10.1.0.1", hosts);
+        Assert.Contains("192.168.1.10", hosts);
+
+        // the pairing link carries the same, capped list
+        var link = PairingCodes.Link("PC", "AB", 8766, hosts, "123456");
+        var h = link.Split('&').Single(p => p.StartsWith("h=", StringComparison.Ordinal))[2..];
+        Assert.Equal(Lan.MaxHosts, h.Split(',').Length);
+        Assert.Contains("192.168.1.10", h);
+        Assert.Contains("10.1.0.1", h);
+    }
+
+    [Fact]
+    public void ADetectedTailscaleAddressKeepsTheLastPlaceWhenTheListIsFull()
+    {
+        string[] extras = ["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5", "10.1.0.6"];
+        var hosts = Lan.MergeAddresses(["192.168.1.10", "192.168.2.10"], ["100.64.0.10"], extras);
+        Assert.Equal(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5", "10.1.0.6", "192.168.1.10", "100.64.0.10"], hosts);
+
+        // a Tailscale address already among the extras takes no second place
+        var listed = Lan.MergeAddresses(["192.168.1.10", "192.168.2.10"], ["100.64.0.10"], ["100.64.0.10"]);
+        Assert.Equal(["100.64.0.10", "192.168.1.10", "192.168.2.10"], listed);
+    }
+
+    [Fact]
+    public void ExtraLanHostsAreCappedAtSix()
+    {
+        var hosts = Lan.NormalizeExtraHosts(["10.1.0.1", "10.1.0.2", "10.1.0.3", "10.1.0.4", "10.1.0.5", "10.1.0.6", "10.1.0.7"]);
+        Assert.Equal(Lan.MaxExtraHosts, hosts.Count);
+    }
+
+    [Fact]
     public void ACodeWorksOnceAndCountsTheClaim()
     {
         var codes = new PairingCodes();
@@ -243,12 +313,14 @@ public sealed class PairingTests
             var icons = new ShortcutIconUploads(iconsDir);
             var png = Convert.FromHexString("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082");
 
-            var v1 = cfg.VersionText;
+            // Fix the initial version before the upload starts. A fast save on Windows can reuse the same clock tick.
+            File.SetLastWriteTimeUtc(cfgPath, new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc));
+            var v1 = cfg.Version;
             var enteredRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             var releaseRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var gated = new GatedMemoryStream(png, enteredRead, releaseRead.Task);
 
-            var uploadTask = Program.UploadShortcutIconAsync("temp-sc", v1, gated, "image/png", cfg, icons);
+            var uploadTask = Program.UploadShortcutIconAsync("temp-sc", cfg.VersionText, gated, "image/png", cfg, icons);
             long savedV2;
             try
             {
@@ -256,10 +328,9 @@ public sealed class PairingTests
                 var first = await Task.WhenAny(enteredRead.Task, uploadTask).WaitAsync(TimeSpan.FromSeconds(10));
                 Assert.True(first == enteredRead.Task, "the upload finished before it read the body");
 
-                // Advance config timestamp deterministically and delete temp-sc while body read is suspended
-                File.SetLastWriteTimeUtc(cfgPath, new DateTime(cfg.Version, DateTimeKind.Utc).AddSeconds(-2));
-                _ = cfg.Get();
-                Assert.Null(cfg.Save("""{"shortcuts":[{"id":"keep-me","label":"Keep","cmd":"builtin:mute"}]}""", cfg.Version, out savedV2));
+                // Remove temp-sc while the upload is waiting for its body.
+                Assert.Null(cfg.Save("""{"shortcuts":[{"id":"keep-me","label":"Keep","cmd":"builtin:mute"}]}""", v1, out savedV2));
+                Assert.True(savedV2 > v1, "the settings save must advance the upload's version");
                 icons.Cleanup(() => cfg.Get().Shortcuts.Select(s => s.Id));
             }
             finally

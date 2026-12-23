@@ -19,13 +19,14 @@ public sealed class PhotoFrameTests : IDisposable
     public PhotoFrameTests() => Directory.CreateDirectory(Photos);
     public void Dispose() { try { Directory.Delete(_dir, true); } catch { } }
 
-    private PhotoFrame Frame(bool widget = true, bool pageEnabled = true, bool subfolders = true)
+    private PhotoFrame Frame(bool widget = true, bool pageEnabled = true, bool subfolders = true, bool photoBg = false)
     {
         var path = Path.Combine(_dir, "config.json");
         var widgets = widget ? """[{"id":"w","type":"photos","x":0,"y":0,"w":6,"h":4}]""" : "[]";
+        var bg = photoBg ? ",\"photoBg\":{\"enabled\":true,\"dim\":40}" : "";
         File.WriteAllText(path, $$"""
             {"photos":{"folder":{{JsonSerializer.Serialize(Photos)}},"subfolders":{{(subfolders ? "true" : "false")}}},
-             "pages":[{"id":"p","title":"P","enabled":{{(pageEnabled ? "true" : "false")}},"widgets":{{widgets}} },
+             "pages":[{"id":"p","title":"P","enabled":{{(pageEnabled ? "true" : "false")}},"widgets":{{widgets}}{{bg}}},
                       {"id":"q","title":"Q","widgets":[{"id":"c","type":"clock","x":0,"y":0,"w":6,"h":4}]}]}
             """);
         return new PhotoFrame(new ConfigStore(path), NullLogger<PhotoFrame>.Instance) { CacheDir = Path.Combine(_dir, "cache") };
@@ -66,6 +67,65 @@ public sealed class PhotoFrameTests : IDisposable
         Assert.Equal(2, top.Photos.Count);
         Assert.Equal(PhotoFrame.IdOf(Photos, "trip/c.jpeg"), all.Photos.Single(p => p.Path.EndsWith("c.jpeg")).Id);
         Assert.NotEqual(PhotoFrame.IdOf(Photos, "a.jpg"), PhotoFrame.IdOf(Path.Combine(_dir, "other"), "a.jpg")); // per folder
+    }
+
+    [Fact]
+    public void TheFileNameGoesOnlyToAWidgetWithTheOptionOn()
+    {
+        Directory.CreateDirectory(Path.Combine(Photos, "2024", "Trip"));
+        File.WriteAllBytes(Path.Combine(Photos, "2024", "Trip", "IMG_2041.jpg"), Jpeg);
+        var path = Path.Combine(_dir, "config.json");
+        File.WriteAllText(path, $$$"""
+            {"photos":{"folder":{{{JsonSerializer.Serialize(Photos)}}}},
+             "phones":[{"id":"kitchen","pages":["q"]}],
+             "pages":[{"id":"p","title":"P","widgets":[
+                        {"id":"on","type":"photos","x":0,"y":0,"w":6,"h":4,"options":{"filename":true}},
+                        {"id":"off","type":"photos","x":0,"y":4,"w":6,"h":4,"options":{"filename":false}},
+                        {"id":"plain","type":"photos","x":0,"y":8,"w":6,"h":4},
+                        {"id":"s","type":"stack","x":6,"y":0,"w":6,"h":4,"options":{"widgets":[{"id":"card","type":"photos","enabled":true,"options":{"filename":true}}]}}]},
+                      {"id":"q","title":"Q","widgets":[{"id":"c","type":"clock","x":0,"y":0,"w":6,"h":4,"options":{"filename":true}}]},
+                      {"id":"d","title":"D","enabled":false,"widgets":[{"id":"on","type":"photos","x":0,"y":0,"w":6,"h":4,"options":{"filename":true}}]}]}
+            """);
+        var frame = new PhotoFrame(new ConfigStore(path), NullLogger<PhotoFrame>.Instance) { CacheDir = Path.Combine(_dir, "cache") };
+        frame.ScanNow();
+        var id = Assert.Single(frame.List().Ids);
+
+        Assert.Equal("IMG_2041", frame.NameOf(id, null, "p/on")); // no folder, no extension
+        Assert.Equal("IMG_2041", frame.NameOf(id, null, "p/s:card")); // a Smart Stack card with the option on
+        Assert.Null(frame.NameOf(id, null, "p/off"));
+        Assert.Null(frame.NameOf(id, null, "p/plain")); // off by default
+        Assert.Null(frame.NameOf(id, null, null)); // the photo background names no widget
+        Assert.Null(frame.NameOf(id, null, "d/on")); // a disabled page
+        Assert.Null(frame.NameOf(id, null, "q/c")); // not a Photo frame
+        Assert.Null(frame.NameOf(id, "kitchen", "p/on")); // a phone that doesn't show that page
+        Assert.Null(frame.NameOf("0123456789abcdef", null, "p/on"));
+    }
+
+    [Theory]
+    [InlineData("IMG_2041.jpg", "IMG_2041")]
+    [InlineData(@"D:\Photos\2024\IMG_2041.jpg", "IMG_2041")]
+    [InlineData("Photos/2024/Trip/beach.day.JPEG", "beach.day")]
+    [InlineData("library\\upload/a b.png", "a b")]
+    [InlineData("noextension", "noextension")]
+    [InlineData("\u202Egpj.exe\u0007.jpg", "gpj.exe")]
+    [InlineData(".jpg", null)]
+    [InlineData("Trip/", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void TheCaptionIsTheFileNameWithoutFolderOrExtension(string? file, string? expected)
+    {
+        var caption = PhotoFrame.CaptionOf(file);
+        Assert.Equal(expected, caption);
+        Assert.DoesNotContain('/', caption ?? "");
+        Assert.DoesNotContain('\\', caption ?? "");
+    }
+
+    [Fact]
+    public void ALongCaptionIsCutWithoutSplittingACharacter()
+    {
+        var caption = PhotoFrame.CaptionOf(new string('a', 119) + "\U0001F600" + new string('b', 50) + ".jpg")!;
+        Assert.Equal(119, caption.Length); // the emoji would straddle the limit: it goes whole
+        Assert.Equal(120, PhotoFrame.CaptionOf(new string('a', 300) + ".jpg")!.Length);
     }
 
     [Fact]
@@ -206,6 +266,21 @@ public sealed class PhotoFrameTests : IDisposable
             Assert.NotNull(error);
             Assert.Null((await frame.Get(PhotoFrame.IdOf(Photos, "a.jpg"), CancellationToken.None)).Bytes);
         }
+    }
+
+    [Fact]
+    public async Task APhotoBackgroundOnAnEnabledPageListsAndServesWithoutTheWidget()
+    {
+        File.WriteAllBytes(Path.Combine(Photos, "a.jpg"), Jpeg);
+        // an enabled page with a photo background turns the frame on; a disabled page does not
+        Assert.True(Frame(widget: false, photoBg: true).Shown());
+        Assert.False(Frame(pageEnabled: false, photoBg: true).Shown());
+        var frame = Frame(widget: false, photoBg: true);
+        frame.ScanNow();
+        var (ids, error, _) = frame.List();
+        Assert.Single(ids);
+        Assert.Null(error);
+        Assert.NotNull((await frame.Get(PhotoFrame.IdOf(Photos, "a.jpg"), CancellationToken.None)).Bytes);
     }
 
     [Fact]

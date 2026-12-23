@@ -5,6 +5,7 @@ using System.Drawing.Imaging;
 #endif
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json.Serialization;
 
 namespace PhoneBox.Agent;
 
@@ -13,7 +14,9 @@ public sealed record ProcGroup(string Name, string Title, int Count, double Cpu,
 /// <param name="Session">Claude Code session name when the instance is a Claude Code session.</param>
 /// <param name="Window">Main window title, if any.</param>
 /// <param name="Args">Command-line arguments (without the executable path), shortened.</param>
-public sealed record ProcInstance(int Pid, double Cpu, double MemMb, long? StartedAt, string? Session, string? Window, string? Args, bool Locked);
+/// <param name="Name">The process's own name; only sent for the processes of an app (Group by app).</param>
+public sealed record ProcInstance(int Pid, double Cpu, double MemMb, long? StartedAt, string? Session, string? Window, string? Args, bool Locked,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Name = null);
 
 public sealed record ProcDetail(string Name, string Title, bool Locked, IReadOnlyList<ProcInstance> Instances);
 
@@ -46,17 +49,27 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
     private readonly ConcurrentDictionary<string, (string Title, string? Path)> _meta = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, byte[]?> _icons = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<int, string?> _args = new();
+    // Group by app: the app row each process belongs to (keyed by pid, checked against the name), the app's title and a
+    // program path for its icon, and each program file's product name (Windows)
+    private readonly ConcurrentDictionary<int, (string Name, string Key)> _appOf = new();
+    private readonly ConcurrentDictionary<string, (string Title, string? Path)> _appMeta = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string?> _product = new(StringComparer.OrdinalIgnoreCase);
 
     private Dictionary<int, TimeSpan> _lastCpu = [];
     private volatile Dictionary<int, double> _pidCpu = [];
     private long _lastTs;
     private volatile IReadOnlyList<ProcGroup> _groups = [];
+    private volatile IReadOnlyList<ProcGroup> _appGroups = [];
     private long _lastRequest;
+    private long _lastAppRequest;
 
-    public IReadOnlyList<ProcGroup> Snapshot()
+    /// <summary>The process list: one row per process name, or with <paramref name="byApp"/> one row per app.</summary>
+    public IReadOnlyList<ProcGroup> Snapshot(bool byApp = false)
     {
         Touch();
-        return _groups;
+        if (!byApp || OperatingSystem.IsLinux()) return _groups; // Linux: nothing to group, the plain list is the answer
+        Interlocked.Exchange(ref _lastAppRequest, Environment.TickCount64);
+        return _appGroups;
     }
 
     private void Touch() => Interlocked.Exchange(ref _lastRequest, Environment.TickCount64);
@@ -84,14 +97,17 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
                     _pidCpu = [];
                     _lastTs = 0;
                     _groups = [];
+                    _appGroups = [];
                     _args.Clear();
+                    _appOf.Clear();
                 }
                 await Task.Delay(250, ct); // wake up quickly once requests arrive
             }
         }
     }
 
-    private void Sample()
+    /// <summary>For tests and the sampling loop. On macOS includes PID 0 (<c>kernel_task</c>); elsewhere PID 0 is skipped.</summary>
+    internal void Sample()
     {
         var now = Stopwatch.GetTimestamp();
         var elapsed = _lastTs == 0 ? 0 : (now - _lastTs) / (double)Stopwatch.Frequency;
@@ -99,7 +115,11 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
 
         var cpuNow = new Dictionary<int, TimeSpan>();
         var pidCpu = new Dictionary<int, double>();
-        var acc = new Dictionary<string, (int Count, double Cpu, long Mem, bool Locked, int Pid)>(StringComparer.OrdinalIgnoreCase);
+        // Pid is nullable: on macOS kernel_task is PID 0, so 0 cannot mean "unset".
+        var acc = new Dictionary<string, (int Count, double Cpu, long Mem, bool Locked, int? Pid)>(StringComparer.OrdinalIgnoreCase);
+        // only while a Group by app widget asks: the same processes again, one entry per app
+        var apps = Environment.TickCount64 - Interlocked.Read(ref _lastAppRequest) < 15_000
+            ? new Dictionary<string, (int Count, double Cpu, long Mem, bool Locked)>(StringComparer.OrdinalIgnoreCase) : null;
 
         foreach (var p in Process.GetProcesses())
         {
@@ -107,8 +127,15 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
             {
                 try
                 {
+                    // Windows Idle / Unix schedulers use PID 0 with a real name; only macOS needs PID 0 listed (kernel_task).
+                    if (p.Id == 0 && !OperatingSystem.IsMacOS()) continue;
+#if !WINDOWS
+                    var name = MacDisplayName(p);
+#else
                     var name = p.ProcessName;
-                    if (p.Id == 0) continue;
+#endif
+                    if (string.IsNullOrEmpty(name)) continue;
+
                     double cpu = 0;
                     try
                     {
@@ -120,12 +147,26 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
                     catch { /* protected process: CPU time is not readable */ }
                     pidCpu[p.Id] = cpu;
 
+#if !WINDOWS
+                    var mem = MacMemoryBytes(p);
+#else
                     long mem = 0;
                     try { mem = p.WorkingSet64; } catch { }
+#endif
 
-                    var locked = p.Id == _selfPid || Protected.Contains(name) || !Mine(p);
+                    // PID 0 (macOS kernel_task) and Protected names stay listed but cannot be ended from the phone.
+                    var locked = p.Id == 0 || p.Id == _selfPid || Protected.Contains(name) || !Mine(p);
                     acc.TryGetValue(name, out var a);
-                    acc[name] = (a.Count + 1, a.Cpu + cpu, a.Mem + mem, a.Locked || locked, a.Pid == 0 ? p.Id : a.Pid);
+                    acc[name] = (a.Count + 1, a.Cpu + cpu, a.Mem + mem, a.Locked || locked, a.Pid ?? p.Id);
+                    if (apps is not null)
+                    {
+                        var key = AppOf(p, name);
+                        apps.TryGetValue(key, out var b);
+                        // an app row is locked only when none of its processes can be ended; a plain row keeps the
+                        // rule of the list by name, so it looks the same whether grouping is on or off
+                        apps[key] = (b.Count + 1, b.Cpu + cpu, b.Mem + mem,
+                            b.Count == 0 ? locked : ProcessApps.IsApp(key) ? b.Locked && locked : b.Locked || locked);
+                    }
                 }
                 catch { }
             }
@@ -138,7 +179,7 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
             {
                 if (!_meta.TryGetValue(kv.Key, out var meta) || meta.Path is null)
                 {
-                    meta = ReadMeta(kv.Value.Pid, kv.Key);
+                    meta = ReadMeta(kv.Value.Pid ?? 0, kv.Key);
                     if (meta.Path is not null) _meta[kv.Key] = meta;
                 }
                 return new ProcGroup(kv.Key, meta.Title, kv.Value.Count, Math.Round(kv.Value.Cpu, 1),
@@ -147,37 +188,178 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
             .OrderByDescending(g => g.Cpu)
             .ThenByDescending(g => g.MemMb)
             .ToList();
+
+        if (apps is null)
+        {
+            // grouping stopped: drop the last answer so turning it on again never shows a minutes-old list
+            _appGroups = [];
+            return;
+        }
+        var byName = _groups.ToDictionary(g => g.Name, StringComparer.OrdinalIgnoreCase);
+        _appGroups = apps
+            .Select(kv =>
+            {
+                var (count, cpu, mem, locked) = kv.Value;
+                if (ProcessApps.IsApp(kv.Key))
+                {
+                    var path = _appMeta.TryGetValue(kv.Key, out var m) ? m.Path : null;
+                    return new ProcGroup(kv.Key, m.Title ?? kv.Key[ProcessApps.Prefix.Length..], count, Math.Round(cpu, 1),
+                        Math.Round(mem / 1048576.0), locked, path is not null);
+                }
+                // a program that belongs to no app keeps its process name, title and icon
+                byName.TryGetValue(kv.Key, out var plain);
+                return new ProcGroup(kv.Key, plain?.Title ?? kv.Key, count, Math.Round(cpu, 1),
+                    Math.Round(mem / 1048576.0), locked, plain?.HasIcon ?? false);
+            })
+            .OrderByDescending(g => g.Cpu)
+            .ThenByDescending(g => g.MemMb)
+            .ToList();
     }
 
-    /// <summary>Every instance of a process name, with what identifies each one.</summary>
-    public ProcDetail Detail(string name)
+    /// <summary>The row of the app a process belongs to (<see cref="ProcessApps.Prefix"/> and its name), or its own name.</summary>
+    private string AppOf(Process p, string name)
     {
+        if (OperatingSystem.IsLinux()) return name; // Linux stays one row per program
+        if (_appOf.TryGetValue(p.Id, out var known) && known.Name == name) return known.Key;
+        string? path = null, product = null;
+        try
+        {
+#if WINDOWS
+            path = ImagePath(p.Id);
+            if (path is not null)
+                product = _product.GetOrAdd(path, f => { try { return FileVersionInfo.GetVersionInfo(f).ProductName; } catch { return null; } });
+#else
+            path = UnixProc.ImagePath(p); // macOS: from the cached ps listing, no process of its own
+#endif
+        }
+        catch { }
+        var app = ProcessApps.AppName(path, product);
+        var key = app is null ? name : ProcessApps.Prefix + app;
+        if (app is not null && path is not null)
+        {
+            // the row's icon: the main program rather than whichever helper was seen first
+            var current = _appMeta.TryGetValue(key, out var m) ? m.Path : null;
+            if (ProcessApps.BetterIconPath(app, current, path))
+            {
+                _appMeta[key] = (app, path);
+                if (current is not null) _icons.TryRemove(key, out _);
+            }
+        }
+        _appOf[p.Id] = (name, key);
+        return key;
+    }
+
+    private static string? ProcName(Process p) =>
+#if !WINDOWS
+        MacDisplayName(p);
+#else
+        p.ProcessName;
+#endif
+
+    /// <summary>Every process of one app row, with its own name; a plain name matches the processes of no app.</summary>
+    private IEnumerable<(Process P, string Name)> ProcessesOfApp(string key)
+    {
+        foreach (var p in Process.GetProcesses())
+        {
+            string? own = null;
+            try { own = ProcName(p); } catch { }
+            if (own is not null && AppOf(p, own).Equals(key, StringComparison.OrdinalIgnoreCase)) yield return (p, own);
+            else p.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// Instances of <paramref name="name"/>. On macOS, <see cref="Process.GetProcessesByName"/>
+    /// skips processes whose <see cref="Process.ProcessName"/> is empty (including PID 0 /
+    /// <c>kernel_task</c>); those are matched with the same recovery as <see cref="Sample"/>.
+    /// </summary>
+    private static IEnumerable<Process> ProcessesNamed(string name)
+    {
+        var seen = new HashSet<int>();
+        foreach (var p in Process.GetProcessesByName(name))
+        {
+            seen.Add(p.Id);
+            yield return p;
+        }
+#if !WINDOWS
+        if (!OperatingSystem.IsMacOS()) yield break;
+        foreach (var p in Process.GetProcesses())
+        {
+            if (!seen.Add(p.Id)) { p.Dispose(); continue; }
+            string? recovered = null;
+            try { recovered = MacDisplayName(p); }
+            catch { p.Dispose(); continue; }
+            if (recovered is not null && recovered.Equals(name, StringComparison.OrdinalIgnoreCase))
+                yield return p;
+            else
+                p.Dispose();
+        }
+#endif
+    }
+
+#if !WINDOWS
+    /// <summary>
+    /// macOS display name: <see cref="Process.ProcessName"/>, else <c>ps</c> comm, else
+    /// <c>kernel_task</c> for PID 0.
+    /// </summary>
+    private static string? MacDisplayName(Process p)
+    {
+        var name = p.ProcessName;
+        if (!OperatingSystem.IsMacOS()) return string.IsNullOrEmpty(name) ? null : name;
+        if (string.IsNullOrEmpty(name)) name = UnixProc.Comm(p.Id) ?? "";
+        if (p.Id == 0 && string.IsNullOrEmpty(name)) name = "kernel_task";
+        return string.IsNullOrEmpty(name) ? null : name;
+    }
+
+    /// <summary>Working set, or on macOS ps RSS / kernel wired when WorkingSet64 is 0.</summary>
+    private static long MacMemoryBytes(Process p)
+    {
+        long mem = 0;
+        try { mem = p.WorkingSet64; } catch { }
+        if (mem > 0 || !OperatingSystem.IsMacOS()) return mem;
+        var rss = UnixProc.RssBytes(p.Id);
+        if (rss > 0) return rss;
+        return p.Id == 0 ? UnixProc.KernelWiredBytes() : 0;
+    }
+#endif
+
+    /// <summary>Every instance of a process name, with what identifies each one. With <paramref name="byApp"/> (or an app
+    /// row's name) the processes of one app row instead, each with its own name.</summary>
+    public ProcDetail Detail(string name, bool byApp = false)
+    {
+        byApp = !OperatingSystem.IsLinux() && (byApp || ProcessApps.IsApp(name)); // Linux: no app rows
         Touch();
         var claudeByPid = sessions.Snapshot().Where(s => s.Pid is not null)
             .GroupBy(s => s.Pid!.Value)
             .ToDictionary(g => g.Key, g => g.OrderByDescending(s => s.Since).First().Name);
         var cpu = _pidCpu;
         var list = new List<ProcInstance>();
-        foreach (var p in Process.GetProcessesByName(name))
+        foreach (var (p, own) in byApp ? ProcessesOfApp(name) : ProcessesNamed(name).Select(x => (x, name)))
         {
             using (p)
             {
                 try
                 {
                     long mem = 0;
+#if !WINDOWS
+                    mem = MacMemoryBytes(p);
+#else
                     try { mem = p.WorkingSet64; } catch { }
+#endif
                     long? started = null;
                     try { started = new DateTimeOffset(p.StartTime).ToUnixTimeMilliseconds(); } catch { }
                     string? window = null;
                     try { window = string.IsNullOrWhiteSpace(p.MainWindowTitle) ? null : p.MainWindowTitle; } catch { }
-                    var locked = p.Id == _selfPid || Protected.Contains(name) || !Mine(p);
+                    var locked = p.Id == 0 || p.Id == _selfPid || Protected.Contains(own) || !Mine(p);
                     list.Add(new ProcInstance(p.Id, Math.Round(cpu.GetValueOrDefault(p.Id), 1), Math.Round(mem / 1048576.0),
-                        started, claudeByPid.GetValueOrDefault(p.Id), window, _args.GetOrAdd(p.Id, ReadArgs), locked));
+                        started, claudeByPid.GetValueOrDefault(p.Id), window, _args.GetOrAdd(p.Id, ReadArgs), locked, byApp ? own : null));
                 }
                 catch { }
             }
         }
-        if ((!_meta.TryGetValue(name, out var meta) || meta.Path is null) && list.Count > 0)
+        (string Title, string? Path) meta = default;
+        if (ProcessApps.IsApp(name)) meta = _appMeta.TryGetValue(name, out var am) ? am : (name[ProcessApps.Prefix.Length..], null);
+        else if ((!_meta.TryGetValue(name, out meta) || meta.Path is null) && list.Count > 0)
         {
             meta = ReadMeta(list[0].Pid, name);
             if (meta.Path is not null) _meta[name] = meta;
@@ -192,14 +374,22 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
     public KillResult Kill(string name)
     {
         if (string.IsNullOrWhiteSpace(name)) return new(0, 0, "no name given");
+        if (ProcessApps.IsApp(name)) return new(0, 0, "an app's processes are ended one at a time");
         if (Protected.Contains(name)) return new(0, 0, $"{name} is protected and cannot be terminated");
 
         int killed = 0, failed = 0;
-        foreach (var p in Process.GetProcessesByName(name))
+        // Same recovered-name match as the process list / Detail, so every listed instance is considered.
+        foreach (var p in ProcessesNamed(name))
         {
             using (p)
             {
-                if (p.Id == _selfPid || !Mine(p)) { failed++; continue; }
+#if !WINDOWS
+                var resolved = MacDisplayName(p) ?? "";
+#else
+                var resolved = p.ProcessName;
+#endif
+                // Check the resolved process name (not the request spelling) so case variants cannot bypass Protected.
+                if (p.Id == 0 || p.Id == _selfPid || Protected.Contains(resolved) || !Mine(p)) { failed++; continue; }
                 try { p.Kill(); killed++; }
                 catch { failed++; }
             }
@@ -216,13 +406,18 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
     /// </summary>
     public KillResult KillPid(int pid)
     {
+        if (pid == 0) return new(0, 0, "PID 0 is protected and cannot be terminated");
         if (pid == _selfPid) return new(0, 0, "that is the PhoneBox agent itself");
         Process p;
         try { p = Process.GetProcessById(pid); }
         catch { return new(0, 0, "process not found"); }
         using (p)
         {
+#if !WINDOWS
+            var name = MacDisplayName(p) ?? "";
+#else
             var name = p.ProcessName;
+#endif
             if (Protected.Contains(name)) return new(0, 0, $"{name} is protected and cannot be terminated");
             if (!Mine(p)) return new(0, 0, "process belongs to another session or user");
             var descendants = Descendants(pid);
@@ -234,7 +429,12 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
                 try
                 {
                     using var c = Process.GetProcessById(d);
-                    if (d == _selfPid || Protected.Contains(c.ProcessName) || !Mine(c)) { skipped++; continue; }
+#if !WINDOWS
+                    var childName = MacDisplayName(c) ?? "";
+#else
+                    var childName = c.ProcessName;
+#endif
+                    if (d == _selfPid || Protected.Contains(childName) || !Mine(c)) { skipped++; continue; }
                     c.Kill();
                     killed++;
                 }
@@ -289,7 +489,9 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
     public byte[]? Icon(string name)
     {
         if (_icons.TryGetValue(name, out var cached) && cached is not null) return cached;
-        if (!_meta.TryGetValue(name, out var meta) || meta.Path is null)
+        var meta = default((string Title, string? Path));
+        if (ProcessApps.IsApp(name)) _appMeta.TryGetValue(name, out meta);
+        else if (!_meta.TryGetValue(name, out meta) || meta.Path is null)
         {
             foreach (var p in Process.GetProcessesByName(name))
             {
@@ -325,6 +527,12 @@ public sealed class ProcessMonitor(ILogger<ProcessMonitor> log, SessionMonitor s
 #endif
         if (png is not null) _icons[name] = png;
         return png;
+    }
+
+    /// <summary>The name people know a process by (its file description on Windows), or the process name.</summary>
+    internal static string Title(int pid, string name)
+    {
+        try { return ReadMeta(pid, name).Title; } catch { return name; }
     }
 
     private static (string Title, string? Path) ReadMeta(int pid, string name)

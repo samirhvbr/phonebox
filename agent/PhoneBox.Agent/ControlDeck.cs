@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -14,13 +15,24 @@ public sealed partial class ControlDeck : BackgroundService
     private readonly IDeckNative _native;
     private readonly Func<long> _now;
     private readonly SpotifyControl? _spotify;
+    private readonly PlexControl? _plex;
     private readonly ControlTasks _tasks;
     private readonly MicrophoneLeases _ptt;
     // Serializes push-to-talk with panic, so a hold cannot begin between panic dropping the leases and muting.
     private readonly Lock _pttGate = new();
     // Microphones panic could not mute; retried until the mute lands or the user sets the device's mute state.
     private readonly HashSet<string> _panicPending = [];
+    // Microphones panic or "Mics off, camera off" closed while they were open (guarded by _pttGate): "mics-on" (#645)
+    // opens these again, and only these, so a microphone the user keeps muted stays muted.
+    private readonly HashSet<string> _micsToReopen = [];
+    // Bumped whenever panic or "Mics off" records microphones (under _pttGate), so a prune based on an older device
+    // reading never removes a newer record.
+    private int _micsRecorded;
     private readonly PowerConfirmations _power = new(() => Environment.TickCount64);
+    // Linux: the ten-band equalizer of the Equalizer widget (a PipeWire filter chain); elsewhere it only says it is unavailable
+    private readonly AudioEqualizer _equalizer = new();
+    // Linux: temporary virtual sink used while a media widget with "Silence the computer's speakers while listening" is active
+    private readonly LinuxSilenceSink _silenceSink;
     private readonly SemaphoreSlim _profiles = new(1, 1);
     private readonly SemaphoreSlim _listeners = new(2, 2);
     private readonly Lock _state = new();
@@ -38,31 +50,45 @@ public sealed partial class ControlDeck : BackgroundService
     private long _radioStartedAt, _radioElapsedMs;
     private Task? _hardwareJob;
     private long _hardwareAt;
+    // whether the last monitor read asked the monitors for their brightness (guarded by _state)
+    private bool _hardwareBrightness;
     private IReadOnlyList<DeckMonitor> _monitors = [];
+    // Brightness levels set since the running monitor read began (guarded by _state): that read may have seen the monitor
+    // before the set, and must not bring the old level back for the next 30 s (#360).
+    private readonly Dictionary<string, int> _brightnessSet = new(StringComparer.Ordinal);
+    private readonly object _brightnessGate = new();
     private IReadOnlyList<DeckItem> _plans = [], _midi = [];
+    // counts the power plans shown by a selection (under _state): a read of the plans that started before one does not
+    // replace what that selection showed. Selections run one at a time, so the mark is the plan set last.
+    private long _plansGeneration;
+    private readonly SemaphoreSlim _planGate = new(1, 1);
 
     private readonly PushStore? _push;
     private readonly AudioControl? _master;
-    public ControlDeck(ConfigStore config, AudioControl audio, MediaMonitor media, ILogger<ControlDeck> log, SpotifyControl spotify, PushStore push)
-        : this(config, CreateNative(audio, media, log), log, null, push, audio, spotify) { }
+    private readonly IVirtualCamera? _camera;
+    private Task _silenceRecovery = Task.CompletedTask;
+    public ControlDeck(ConfigStore config, AudioControl audio, MediaMonitor media, ILogger<ControlDeck> log, SpotifyControl spotify, PlexControl plex, PushStore push, ObsMonitor obs)
+        : this(config, CreateNative(audio, media, log), log, null, push, audio, spotify, plex: plex, camera: obs) { }
 
     private static IDeckNative CreateNative(AudioControl audio, MediaMonitor media, ILogger log)
     {
 #if WINDOWS
         return new WindowsDeckNative(media, log);
 #else
-        return new PortableDeckNative(audio, media);
+        return new PortableDeckNative(audio, media, pulse: PulseDeckAudio.TryCreate(), brightness: KdeBrightness.TryCreate(),
+            mac: MacDeckAudio.TryCreate());
 #endif
     }
-    internal ControlDeck(ConfigStore config, IDeckNative native, ILogger<ControlDeck> log, Func<long>? now = null, PushStore? push = null, AudioControl? master = null, SpotifyControl? spotify = null, RadioLogoCache? logos = null)
+    internal ControlDeck(ConfigStore config, IDeckNative native, ILogger<ControlDeck> log, Func<long>? now = null, PushStore? push = null, AudioControl? master = null, SpotifyControl? spotify = null, RadioLogoCache? logos = null, PlexControl? plex = null, IVirtualCamera? camera = null, LinuxSilenceSink? silenceSink = null)
     {
-        _config = config; _log = log; _push = push; _master = master; _spotify = spotify;
+        _config = config; _log = log; _push = push; _master = master; _spotify = spotify; _plex = plex; _camera = camera;
         _now = now ?? (() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         _tasks = new(config, log);
         _native = native;
         _logos = logos ?? new RadioLogoCache();
+        _silenceSink = silenceSink ?? new LinuxSilenceSink(log);
         _native.SoundStopped += OnNativeSoundStopped;
-        _ptt = new(id => _native.Audio().Devices.FirstOrDefault(d => d.Id == id && d.Direction == "input")?.Muted,
+        _ptt = new(id => _native.MicrophoneMuted(id),
             (id, muted) => { try { var ok = _native.Device(id, null, muted); Invalidate(); return ok; } catch { return false; } }, () => Environment.TickCount64);
     }
     private DeckAudio Audio()
@@ -74,9 +100,62 @@ public sealed partial class ControlDeck : BackgroundService
             return _audio = _native.Audio();
         }
     }
-    private DeckAudio AudioForPhone()
+    /// <summary>The deck widgets that draw level meters. The Microphone widget is left out: Linux meters no microphone,
+    /// so it would only start output meters nobody sees.</summary>
+    private static readonly HashSet<string> MeterWidgets =
+        new(["audio-mixer", "app-volume", "device-volume", "audio-balance", "audio-meter"], StringComparer.Ordinal);
+
+    /// <summary>Whether an enabled page holds a widget with a level meter: only then may the phone's state request start
+    /// on-demand meters (parec on Linux).</summary>
+    internal static bool MetersShown(AgentConfig config) =>
+        config.Widgets(enabledPagesOnly: true).Any(w => MeterWidgets.Contains(w.Type));
+
+    /// <summary>
+    /// Whether an enabled page holds a Display brightness widget: only then are the monitors asked for their brightness
+    /// (DDC/CI on Windows), since some monitors and drivers blank the screen for a moment on that traffic (#902). The
+    /// monitor list itself (names and modes) is read either way.
+    /// </summary>
+    internal static bool BrightnessShown(AgentConfig config) =>
+        config.Widgets(enabledPagesOnly: true).Any(w => w.Type == "brightness");
+
+    /// <summary>Whether an enabled page holds an Equalizer widget with "Allow turning the equalizer on and changing it from
+    /// the phone" ticked (off by default, like the other widgets that control the computer): only then may the phone turn
+    /// the equalizer on, move a band or reset it, so removing or hiding the widget, or unticking the option, takes that
+    /// control away. Turning it off is always allowed.</summary>
+    /// <summary>Whether an enabled page holds a Power controls widget with "Show the hibernate button" enabled
+    /// (off by default so existing layouts and unconfigured hibernates stay hidden).</summary>
+    internal static bool HibernateShown(AgentConfig config) =>
+        config.Widgets(enabledPagesOnly: true).Any(w => w.Type == "power-controls" && w.Bool("showHibernate") == true);
+    internal static bool EqualizerShown(AgentConfig config) =>
+        config.Widgets(enabledPagesOnly: true).Any(w => w.Type == "equalizer" && w.Bool("control") == true);
+
+    /// <summary>Whether a phone's state request may start meters: read now, not from a config taken before an await, so a
+    /// request in flight while "Show sound levels on Linux" is turned off starts nothing.</summary>
+    private bool LevelsAllowed()
     {
-        var audio = Audio();
+        var c = _config.Get();
+        return c.Controls.LinuxLevels && MetersShown(c);
+    }
+
+    private DeckAudio AudioForPhone(bool wantLevels = false)
+    {
+        if (wantLevels) _native.WantLevels();
+        // the switch is off (or no page shows meters): what a phone asked for before stops now, not after IdleMs
+        else if (!LevelsAllowed()) _native.DropLevels();
+        return MarkHidden(ByApplication(Audio()), _config.Get().Controls.HiddenOutputs);
+    }
+
+    internal static DeckAudio MarkHidden(DeckAudio audio, IReadOnlyCollection<string>? hidden)
+    {
+        if (hidden is not { Count: > 0 }) return audio;
+        var ids = new HashSet<string>(hidden, StringComparer.Ordinal);
+        return audio with { Devices = audio.Devices.Select(d => d.Direction == "output" && ids.Contains(d.Id) ? d with { Hidden = true } : d).ToArray() };
+    }
+
+    /// <summary>The application streams as the phone sees them: one per application ("application:&lt;key&gt;"), with
+    /// the loudest stream's peak.</summary>
+    private static DeckAudio ByApplication(DeckAudio audio)
+    {
         if (!audio.Available || audio.Sessions.Count == 0) return audio;
         var defaultOutput = audio.Defaults?.GetValueOrDefault("output:1");
         var sessions = audio.Sessions
@@ -89,6 +168,7 @@ public sealed partial class ControlDeck : BackgroundService
                 {
                     Id = "application:" + group.Key,
                     Peak = group.Max(s => s.Peak),
+                    OutputDeviceIds = group.Select(s => s.DeviceId).Distinct(StringComparer.Ordinal).ToArray(),
                 };
             })
             .ToArray();
@@ -121,7 +201,60 @@ public sealed partial class ControlDeck : BackgroundService
             if (TryMute(id)) _panicPending.Remove(id);
     }
 
-    public async Task<object> Snapshot(CancellationToken ct)
+    /// <param name="levels">The phone's deck widgets ask for level meters; the desktop settings page reads the same state
+    /// without them, so opening a control's options on the computer starts no on-demand meter (parec on Linux).</param>
+    /// <summary>
+    /// GET /api/controls/state. Only the phone's widgets that draw level meters send <c>?levels=true</c>: the settings
+    /// page and the other deck widgets read the same state and must start no meter. The value is read leniently (a
+    /// typed <c>bool?</c> would answer 400 to <c>levels=1</c>, and the whole deck with it): "true" or "1" asks for
+    /// levels, anything else does not.
+    /// </summary>
+    internal static void MapState(IEndpointRouteBuilder app) =>
+        app.MapGet("/api/controls/state", async (string? levels, ControlDeck deck, CancellationToken ct) =>
+            Results.Json(await deck.Snapshot(ct, WantsLevels(levels))));
+
+    /// <summary>
+    /// GET /api/controls/levels: only the ids and peaks the controls state already sends (no names, no paths), for the
+    /// phone's meters to move between state requests. One reading serves every phone for <see cref="LevelsCacheMs"/>, and
+    /// a single reading runs at a time; on Linux it only reads the meters already running (started by the state request
+    /// with "Show sound levels on Linux" on), so asking here starts nothing.
+    /// </summary>
+    internal static void MapLevels(IEndpointRouteBuilder app) =>
+        app.MapGet("/api/controls/levels", (ControlDeck deck) => Results.Json(deck.Levels()));
+
+    internal const int LevelsCacheMs = 100;
+    private readonly Lock _levelsGate = new();
+    private (long At, MeterLevels Value)? _levels;
+
+    public sealed record MeterLevel(string Id, double Peak);
+    public sealed record MeterLevels(IReadOnlyList<MeterLevel> Devices, IReadOnlyList<MeterLevel> Sessions);
+
+    public MeterLevels Levels()
+    {
+        lock (_levelsGate) // a second phone waits for the reading in progress instead of starting its own
+        {
+            var now = _now();
+            if (_levels is { } kept && now - kept.At >= 0 && now - kept.At < LevelsCacheMs) return kept.Value;
+            MeterLevels value;
+            try
+            {
+                var audio = _native.Levels();
+                value = audio is { Available: true }
+                    ? new([.. audio.Devices.Select(d => new MeterLevel(d.Id, Math.Round(d.Peak, 4)))],
+                        [.. ByApplication(audio).Sessions.Select(x => new MeterLevel(x.Id, Math.Round(x.Peak, 4)))])
+                    : new([], []);
+            }
+            catch (Exception ex) { _log.LogDebug(ex, "Control Deck levels failed"); value = new([], []); }
+            // timed from the end of the reading: the phones that waited for a slow one share it instead of each reading again
+            _levels = (_now(), value);
+            return value;
+        }
+    }
+
+    internal static bool WantsLevels(string? levels) =>
+        levels is "1" || string.Equals(levels, "true", StringComparison.OrdinalIgnoreCase);
+
+    public async Task<object> Snapshot(CancellationToken ct, bool levels = false)
     {
         RefreshHardware();
         var c = _config.Get();
@@ -132,13 +265,19 @@ public sealed partial class ControlDeck : BackgroundService
         lock (_state) sleep = _sleep.Select(p => (object)new { id = p.Key, at = p.Value }).ToArray();
         return new
         {
-            platform = AppPaths.Os, audio = AudioForPhone(), media, mediaError,
-            monitors = _monitors, powerPlans = _plans, midi = _midi, hardwareLoading = _hardwareJob?.IsCompleted == false,
+            platform = AppPaths.Os, audio = AudioForPhone(wantLevels: levels && LevelsAllowed()), media, mediaError,
+            canRouteApplications = RouteAudioUnavailable(_native.CanRouteApplications, c.Controls.MixerExecutable) is null,
+            // a level read while a brightness widget was shown is not passed on once none is (the settings as they are
+            // now, not as they were before the media await above)
+            monitors = BrightnessShown(_config.Get()) ? _monitors : _monitors.Select(m => m with { Brightness = null }).ToArray(),
+            powerPlans = _plans, midi = _midi, hardwareLoading = _hardwareJob?.IsCompleted == false,
             actions = c.Controls.Actions.Where(a => a.Enabled).Select(Describe).ToArray(),
             shortcuts = c.Shortcuts.Select(DescribeShortcut),
             profiles = c.Controls.Profiles.Select(p => new DeckItem(p.Id, p.Label, "profile")),
-            allowListening = c.Controls.AllowListening, allowPower = c.Controls.AllowPower,
+            allowListening = ListeningAllowed(c), allowPower = c.Controls.AllowPower,
             ducking = _duckPercent is not null,
+            micsToUnmute = MicsToUnmute(),
+            equalizer = _equalizer.State(),
             sleep,
         };
     }
@@ -147,15 +286,34 @@ public sealed partial class ControlDeck : BackgroundService
     {
         lock (_state)
         {
-            if (_hardwareJob?.IsCompleted == false || Environment.TickCount64 - _hardwareAt < 30_000) return;
+            var brightness = BrightnessShown(_config.Get());
+            // a brightness widget that has just been added does not wait for the next read to get its levels
+            if (_hardwareJob?.IsCompleted == false
+                || (Environment.TickCount64 - _hardwareAt < 30_000 && (_hardwareBrightness || !brightness))) return;
             _hardwareAt = Environment.TickCount64;
+            _hardwareBrightness = brightness;
+            _brightnessSet.Clear(); // the read below starts after every set so far, so it sees them
+            var plansGeneration = _plansGeneration;
             _hardwareJob = Task.Run(() =>
             {
-                try { _monitors = _native.Monitors(); _plans = _native.PowerPlans(); _midi = _native.MidiPorts(); }
+                try
+                {
+                    // asked again as the read starts: a widget removed in between must not start DDC/CI traffic
+                    var monitors = _native.Monitors(brightness && BrightnessShown(_config.Get()));
+                    lock (_state) _monitors = WithBrightnessSet(monitors);
+                    var plans = _native.PowerPlans();
+                    lock (_state) if (_plansGeneration == plansGeneration) _plans = plans;
+                    _midi = _native.MidiPorts();
+                }
                 catch (Exception ex) { _log.LogDebug(ex, "Control hardware discovery failed"); }
             });
         }
     }
+
+    /// <summary>The monitors with the brightness levels set since the running read began. Call under <c>_state</c>.</summary>
+    private IReadOnlyList<DeckMonitor> WithBrightnessSet(IReadOnlyList<DeckMonitor> monitors) =>
+        _brightnessSet.Count == 0 ? monitors
+            : monitors.Select(m => _brightnessSet.TryGetValue(m.Id, out var level) ? m with { Brightness = level } : m).ToArray();
 
     /// <summary>Returns a draft for the desktop editor; saving still uses the ordinary config version check.</summary>
     public DeckProfile CaptureProfile()
@@ -164,13 +322,17 @@ public sealed partial class ControlDeck : BackgroundService
         if (!audio.Available) throw new InvalidOperationException("Audio is unavailable");
         return new DeckProfile { Id = "profile-" + Guid.NewGuid().ToString("N")[..12], Label = "Audio profile",
             Defaults = audio.Defaults?.ToDictionary(p => p.Key, p => p.Value) ?? [],
-            Levels = audio.Devices.Where(d => d.CanControl).Select(d => new DeckLevel("device", d.Id, d.Volume, d.Muted))
+            // a device that has only a mute, and no volume, keeps its mute choice: applying the profile
+            // writes only that (Profile), never the volume listed beside it
+            Levels = audio.Devices.Where(d => d.CanControl)
+                .Select(d => new DeckLevel("device", d.Id, d.Volume, d.Muted))
                 .Concat(audio.Sessions.GroupBy(ApplicationKey, StringComparer.Ordinal).Select(g => new DeckLevel("application", g.Key, g.First().Volume, g.First().Muted))).ToList() };
     }
 
     public string TaskOutput(string id) => _tasks.Output(id);
 
-    public async Task<DeckResult> Act(string kind, string? id, string? op, int? value, bool? muted, string? lease, CancellationToken ct)
+    public async Task<DeckResult> Act(string kind, string? id, string? op, int? value, bool? muted, string? lease,
+        CancellationToken ct, string? output = null, string? widget = null, string? deviceId = null)
     {
         id ??= ""; op ??= "";
         if (id.Length > 2048 || op.Length > 64 || lease?.Length > 64) return new(false, "Invalid control request");
@@ -179,6 +341,8 @@ public sealed partial class ControlDeck : BackgroundService
             bool ok;
             switch (kind)
             {
+                case "route-application":
+                    return await RouteMixerApplication(id, output, widget, deviceId, ct);
                 case "device":
                     if (value is null && muted is null) return new(false, "Choose a volume or mute state");
                     if (!Audio().Devices.Any(d => d.Id == id && d.CanControl) || value is < 0 or > 100) return new(false, "Audio device is unavailable");
@@ -189,7 +353,8 @@ public sealed partial class ControlDeck : BackgroundService
                         lock (_pttGate)
                         {
                             ok = _native.Device(id, value, muted, op is "left" ? 0 : op is "right" ? 1 : null);
-                            if (ok) _panicPending.Remove(id);
+                            // the user's own choice also ends what "Unmute microphones" would do for this microphone
+                            if (ok) { _panicPending.Remove(id); _micsToReopen.Remove(id); }
                         }
                         break;
                     }
@@ -255,10 +420,13 @@ public sealed partial class ControlDeck : BackgroundService
                     {
                         // Held across the mutes: a hold that began in between would save the still-open state as
                         // its original and reopen the microphone when it ends.
-                        _ptt.AbandonAll();
+                        var held = _ptt.AbandonAll();
+                        var atRest = MicMutes();
+                        _micsRecorded++;
                         ok = true;
                         foreach (var d in controllable)
                         {
+                            if (d.Direction == "input" && OpenAtRest(d.Id, held, atRest)) _micsToReopen.Add(d.Id);
                             var mutedNow = TryMute(d.Id);
                             // the leases no longer restore anything, so a microphone left open keeps a pending mute
                             if (mutedNow) _panicPending.Remove(d.Id);
@@ -267,22 +435,60 @@ public sealed partial class ControlDeck : BackgroundService
                         }
                     }
                     break;
+                case "mics-camera-off": return await MicsCameraOff(ct);
+                case "mics-on": return MicsOn();
                 case "sound-stop":
                     if (string.IsNullOrEmpty(id)) { StopAllRadios(clearLast: true); _native.StopSound(null); }
                     else { StopRadio(id, clearLast: true); }
                     ok = true; break;
                 case "action": return await Action(id, op, value, ct);
-                case "brightness": ok = value is >= 0 and <= 100 && _native.Brightness(id, value.Value); break;
+                case "brightness":
+                    // one set at a time, so the level shown is the one the monitor got last when a drag sends sets at once
+                    lock (_brightnessGate)
+                    {
+                        ok = value is >= 0 and <= 100 && _native.Brightness(id, value.Value);
+                        // shown at once: the next monitor read can be up to 30 s away (#360)
+                        if (ok) lock (_state) { _brightnessSet[id] = value!.Value; _monitors = WithBrightnessSet(_monitors); }
+                    }
+                    break;
                 case "desktop": ok = value is -1 or 1 && await _native.PlatformAction("desktop", "", null, value.Value, ct); break;
-                case "power-plan": ok = _native.PowerPlans().Any(p => p.Id == id) && await _native.PlatformAction("power-plan", id, null, 0, ct); break;
+                case "power-plan":
+                    var known = _native.PowerPlans();
+                    if (!known.Any(p => p.Id == id)) { ok = false; break; }
+                    await _planGate.WaitAsync(ct);
+                    try
+                    {
+                        ok = await _native.PlatformAction("power-plan", id, null, 0, ct);
+                        // shown at once: the next read of the plans can be up to a minute away (#821)
+                        if (ok) lock (_state) { _plansGeneration++; _plans = known.Select(p => p with { State = p.Id == id ? "Active" : "Available" }).ToArray(); }
+                    }
+                    finally { _planGate.Release(); }
+                    break;
                 case "power-arm":
-                    if (!_config.Get().Controls.AllowPower || id is not ("sleep" or "restart" or "shutdown")) return new(false, "Enable power controls in desktop settings");
+                    if (!_config.Get().Controls.AllowPower || id is not ("sleep" or "restart" or "shutdown" or "hibernate")) return new(false, "Enable power controls in desktop settings");
+                    if (id == "hibernate" && !HibernateShown(_config.Get())) return new(false, "Enable Hibernate in the Power controls widget settings first");
                     return new(true, Lease: _power.Arm(id));
                 case "power":
                     if (!_config.Get().Controls.AllowPower || lease is null || !_power.Consume(lease, id)) return new(false, "Hold the power button to confirm");
-                    ok = await _native.PlatformAction("power", id, null, 0, ct); break;
+                    if (id == "hibernate" && !HibernateShown(_config.Get())) return new(false, "Enable Hibernate in the Power controls widget settings first");
+                    ok = await _native.PlatformAction("power", id, null, 0, ct);
+                    if (!ok && id == "hibernate") return new(false, "Hibernation is disabled or not supported on this device");
+                    break;
                 case "lock": case "monitor-off":
-                    ok = Shortcuts.Execute(new Shortcut { Cmd = "builtin:" + kind, Label = kind }, _log) is null; break;
+                    ok = Shortcuts.Execute(new Shortcut { Cmd = "builtin:" + kind, Label = kind }, _log, _config.Get()) is null; break;
+                case "equalizer":
+                    if (op != "off" && !EqualizerShown(_config.Get())) return new(false, "Allow the phone to control the equalizer in the Equalizer widget's settings first");
+                    // band: id is the band, value its gain in tenths of a dB; on/off/reset take no value
+                    ok = op switch
+                    {
+                        "band" => int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var band) && value is >= -(int)(AudioEqualizer.Limit * 10) and <= (int)(AudioEqualizer.Limit * 10)
+                            && _equalizer.SetBand(band, value.Value / 10.0),
+                        "reset" => _equalizer.Reset(),
+                        "on" => await Task.Run(() => _equalizer.Enable(ct), ct),
+                        "off" => await Task.Run(_equalizer.Disable, ct),
+                        _ => false,
+                    };
+                    break;
                 default: return new(false, "Unknown control action");
             }
             Invalidate();
@@ -290,6 +496,144 @@ public sealed partial class ControlDeck : BackgroundService
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
         catch (Exception ex) { _log.LogDebug(ex, "Control {Kind} failed", kind); return new(false, "Control failed; check the computer's integration settings"); }
+    }
+
+    /// <summary>
+    /// "Mics off, camera off" (#387): mutes every controllable microphone the way panic does, but leaves the outputs
+    /// alone, then stops the OBS virtual camera. Never reports a camera as off unless OBS stopped it or it was off.
+    /// </summary>
+    private async Task<DeckResult> MicsCameraOff(CancellationToken ct)
+    {
+        var audio = _native.Audio();
+        var mics = audio.Available ? audio.Devices.Where(d => d.CanControl && d.Direction == "input").ToArray() : [];
+        string micState;
+        if (mics.Length == 0) micState = "unavailable";
+        else
+        {
+            var all = true;
+            // the same gate as panic: no push-to-talk hold can begin, or reopen a microphone, between the mutes
+            lock (_pttGate)
+            {
+                var held = _ptt.AbandonAll();
+                var atRest = MicMutes();
+                _micsRecorded++;
+                foreach (var mic in mics)
+                {
+                    if (OpenAtRest(mic.Id, held, atRest)) _micsToReopen.Add(mic.Id);
+                    var mutedNow = TryMute(mic.Id);
+                    if (mutedNow) _panicPending.Remove(mic.Id);
+                    else _panicPending.Add(mic.Id); // retried, and push-to-talk refused, until the mute lands
+                    all &= mutedNow;
+                }
+            }
+            micState = all ? "muted" : "pending";
+        }
+        // the camera step runs even when no microphone could be muted
+        VirtualCameraStop camera;
+        try { camera = _camera is null ? VirtualCameraStop.NotConnected : await _camera.StopVirtualCamAsync(ct); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) { _log.LogDebug(ex, "Stopping the OBS virtual camera failed"); camera = VirtualCameraStop.Failed; }
+        var cameraState = camera switch
+        {
+            VirtualCameraStop.Stopped => "stopped", VirtualCameraStop.AlreadyOff => "off",
+            VirtualCameraStop.NotConnected => "not-connected", _ => "failed",
+        };
+        var ok = micState == "muted" && camera is VirtualCameraStop.Stopped or VirtualCameraStop.AlreadyOff;
+        var micText = micState switch
+        {
+            "muted" => "Microphones muted",
+            "pending" => "A microphone could not be muted; retrying",
+            _ => "No microphone could be muted",
+        };
+        var cameraText = cameraState switch
+        {
+            "stopped" => "OBS virtual camera stopped",
+            "off" => "OBS virtual camera was already off",
+            "not-connected" => "Camera not turned off: OBS is not connected",
+            _ => "Camera not turned off: OBS did not stop the virtual camera",
+        };
+        _log.LogInformation("Mics off, camera off: {Mics}; {Camera}", micText, cameraText);
+        return new(ok, ok ? null : micText + " · " + cameraText, Mics: micState, Camera: cameraState);
+    }
+
+    /// <summary>
+    /// Whether a microphone was open before a hold opened it: a push-to-talk hold's own opening is not the user's state
+    /// (<paramref name="held"/> is what <see cref="MicrophoneLeases.AbandonAll"/> returned). <paramref name="atRest"/> is
+    /// read after the holds were dropped, under the gate: a hold that expired just before has restored its microphone by
+    /// then, so an earlier reading would still show it open. A microphone missing from it counts as muted.
+    /// </summary>
+    private static bool OpenAtRest(string id, IReadOnlyDictionary<string, bool> held, IReadOnlyDictionary<string, bool> atRest) =>
+        held.TryGetValue(id, out var mutedBeforeHold) ? !mutedBeforeHold : atRest.TryGetValue(id, out var muted) && !muted;
+
+    /// <summary>Each microphone's mute state now (empty when the devices cannot be read).</summary>
+    private Dictionary<string, bool> MicMutes()
+    {
+        try
+        {
+            var audio = _native.Audio();
+            return audio.Available
+                ? audio.Devices.Where(d => d.Direction == "input").DistinctBy(d => d.Id).ToDictionary(d => d.Id, d => d.Muted) : [];
+        }
+        catch (Exception ex) { _log.LogDebug(ex, "Reading the microphones failed"); return []; }
+    }
+
+    /// <summary>How many microphones "Unmute microphones" would open: the ones panic or "Mics off" closed, still present.</summary>
+    private int MicsToUnmute()
+    {
+        // the set is copied under the gate, and the devices read outside it: panic holds the gate across slow mutes
+        string[] ids;
+        int recorded;
+        lock (_pttGate) { ids = [.. _micsToReopen]; recorded = _micsRecorded; }
+        if (ids.Length == 0) return 0;
+        var audio = Audio();
+        if (!audio.Available) return 0; // nothing can be opened now, but the list is kept for when the devices are back
+        var present = audio.Devices.Where(d => d.CanControl && d.Direction == "input" && ids.Contains(d.Id)).Select(d => d.Id).ToHashSet();
+        // a microphone that is gone is forgotten, so it is not opened if it comes back later
+        // (only if nothing was recorded since the copy: a microphone plugged back in and closed again meanwhile is
+        // newer; and only from a complete listing: one Core Audio could not read is not gone)
+        if (present.Count < ids.Length && audio.Complete)
+            lock (_pttGate) if (recorded == _micsRecorded) _micsToReopen.RemoveWhere(id => ids.Contains(id) && !present.Contains(id));
+        return present.Count;
+    }
+
+    /// <summary>
+    /// "Unmute microphones" (#645): opens the microphones panic or "Mics off, camera off" closed while they were open,
+    /// and no other; a pending mute for them is dropped first so the retry cannot close them again.
+    /// </summary>
+    private DeckResult MicsOn()
+    {
+        lock (_pttGate)
+        {
+            // read under the gate, like panic: a microphone panic records meanwhile is in this reading, so the
+            // reconciliation below cannot drop it
+            var audio = _native.Audio();
+            // the list is kept when the devices cannot be read, so a later tap can still open them
+            if (!audio.Available) return new(false, "Audio is unavailable", Mics: "failed");
+            var mics = audio.Devices.Where(d => d.CanControl && d.Direction == "input" && _micsToReopen.Contains(d.Id)).ToArray();
+            // microphones that are gone are forgotten, so they are not opened if they come back later
+            // (a listing that left out a device it could not read forgets none)
+            if (audio.Complete) _micsToReopen.IntersectWith(mics.Select(m => m.Id));
+            // the ones it left out stay closed and recorded for a later tap, so this tap is not a full success
+            var leftOut = _micsToReopen.Count > mics.Length;
+            if (mics.Length == 0)
+                return leftOut ? new(false, "A microphone muted by PhoneBox could not be read", Mics: "failed")
+                    : new(false, "No microphone muted by PhoneBox to unmute", Mics: "none");
+            var all = !leftOut;
+            var reopened = 0; // counted here: an incomplete listing keeps the records of the ones it left out
+            foreach (var mic in mics)
+            {
+                _panicPending.Remove(mic.Id);
+                bool opened;
+                try { opened = _native.Device(mic.Id, null, false); }
+                catch (Exception ex) { _log.LogDebug(ex, "Unmuting {Id} failed", mic.Id); opened = false; }
+                // a talk key held right now would otherwise close it again when released
+                if (opened) { _micsToReopen.Remove(mic.Id); _ptt.Reopened(mic.Id); reopened++; }
+                all &= opened;
+            }
+            Invalidate();
+            _log.LogInformation("Unmute microphones: {Count} opened again{Failed}", reopened, all ? "" : ", some failed");
+            return new(all, all ? null : "A microphone could not be unmuted", Mics: all ? "unmuted" : "failed");
+        }
     }
 
     private async Task<DeckResult> Profile(string id, CancellationToken ct)
@@ -300,7 +644,13 @@ public sealed partial class ControlDeck : BackgroundService
         try
         {
             var before = Audio();
-            foreach (var level in profile.Levels)
+            // a profile captured while only the system output was listed (macOS before Core Audio devices) saved it as
+            // "default": that level is the default output's now, as the device volume widget reads it. Only there: a Pulse
+            // sink can itself be named "default", and its level must not go to another output when it is gone
+            var defaultOutput = !_native.SavedDefaultIsTheDefaultOutput || before.Devices.Any(d => d.Id == "default") ? null
+                : before.Devices.FirstOrDefault(d => d.Direction == "output" && d.Default)?.Id;
+            var levels = profile.Levels.Select(l => defaultOutput is not null && l.Kind == "device" && l.Id == "default" ? l with { Id = defaultOutput } : l).ToList();
+            foreach (var level in levels)
                 if (level.Kind is not ("device" or "session" or "application") || (level.Kind == "device" ? !before.Devices.Any(d => d.Id == level.Id && d.CanControl) : level.Kind == "session" && !before.Sessions.Any(s => s.Id == level.Id)) || level.Volume is < 0 or > 100)
                     return new(false, "A profile's audio target is unavailable; refresh the profile in desktop settings");
             if (profile.Output is { Length: > 0 } selectedOutput && !before.Devices.Any(d => d.Id == selectedOutput && d.Direction == "output")
@@ -309,7 +659,7 @@ public sealed partial class ControlDeck : BackgroundService
             foreach (var pair in profile.Defaults)
                 if (!audioRole(pair.Key, out _) || !before.Devices.Any(d => d.Id == pair.Value && pair.Key.StartsWith(d.Direction + ":", StringComparison.Ordinal)))
                     return new(false, "A profile's default device is unavailable");
-            foreach (var level in profile.Levels)
+            foreach (var level in levels)
             {
                 if (level.Kind == "application")
                 {
@@ -317,7 +667,14 @@ public sealed partial class ControlDeck : BackgroundService
                         if (!_native.Session(session.Id, level.Volume, level.Muted)) return new(false, "An application level could not be restored");
                     continue;
                 }
-                var ok = level.Kind == "device" ? _native.Device(level.Id, level.Volume, level.Muted) : _native.Session(level.Id, level.Volume, level.Muted);
+                // a level saved for a device that has no volume (by an older agent) still sets its mute, and writes
+                // no volume
+                var volume = level.Kind == "device"
+                    && before.Devices.FirstOrDefault(d => d.Id == level.Id)?.HasVolume == false
+                    ? (int?)null : level.Volume;
+                var ok = level.Kind == "device"
+                    ? _native.Device(level.Id, volume, level.Muted)
+                    : _native.Session(level.Id, level.Volume, level.Muted);
                 if (!ok) return new(false, "Profile could not be applied completely");
             }
             foreach (var pair in profile.Defaults) { audioRole(pair.Key, out var role); if (!_native.DefaultDevice(pair.Value, role)) return new(false, "A profile's audio role could not be restored"); }
@@ -403,7 +760,15 @@ public sealed partial class ControlDeck : BackgroundService
                     if (res.Ok) StopAllRadios(clearLast: true);
                     return res;
                 }, ct);
-            case "audio-route": return await RouteAudio(action, ct);
+            case "plex-playlist":
+                if (_plex is null) return new(false, "Plex is unavailable");
+                return await RunWithMediaFocusAsync(async token =>
+                {
+                    var res = await _plex.Act("playlist", action.Id, token);
+                    if (res.Ok) StopAllRadios(clearLast: true);
+                    return res;
+                }, ct);
+            case "audio-route": return await RouteAudio(action.Target, action.Device, ct, action.Id);
             case "mixer": case "mixer-mute": return MixerAction(action, value);
             default:
                 var ok = await _native.PlatformAction(action.Kind, action.Target, action.Argument, value ?? action.Value, ct);
@@ -454,22 +819,133 @@ public sealed partial class ControlDeck : BackgroundService
         await client.SendAsync(packet, uri.Host, uri.Port, ct);
     }
 
-    public async Task Listen(HttpResponse response, CancellationToken ct)
+    /// <summary>The desktop opt-in for listening: Linux has its own key (<see cref="ControlDeckConfig.LinuxListening"/>).</summary>
+    internal static bool ListeningAllowed(AgentConfig c) =>
+        OperatingSystem.IsLinux() ? c.Controls.LinuxListening : OperatingSystem.IsWindows() && c.Controls.AllowListening;
+
+    /// <summary>
+    /// Whether this phone may listen now: the opt-in is on and the phone shows a widget that carries listening — a
+    /// "Listen to PC audio" widget, or a media widget with its Listen option on — named as "pageId/widgetId" on an
+    /// enabled page (as Spectrum bars need their widget). Without it no capture starts, so the phone token alone does
+    /// not open the computer's audio.
+    /// </summary>
+    internal static bool MayListen(AgentConfig c, string? deviceId, string? widget) =>
+        ListeningAllowed(c) && (PanelWidgets.Find(c, deviceId, widget, ListenWidgetType) is not null
+            || PanelWidgets.Find(c, deviceId, widget, MediaWidgetType) is { } media && media.Bool("listen") == true);
+
+    internal const string ListenWidgetType = "pc-listen";
+    internal const string MediaWidgetType = "media";
+
+    /// <summary>
+    /// Whether this listening request should also silence the computer's speakers on Linux by routing the default
+    /// output through a temporary PipeWire virtual sink (read strictly from the widget config, never from the request).
+    /// </summary>
+    internal static bool SilenceSpeakersWanted(AgentConfig c, string? deviceId, string? widget) =>
+        OperatingSystem.IsLinux() && ListeningAllowed(c)
+        && PanelWidgets.Find(c, deviceId, widget, MediaWidgetType) is { } media
+        && media.Bool("listen") == true && media.Bool("silenceSpeakers") == true;
+
+    /// <param name="stillAuthorized">Whether the phone that asked may still use the agent: its key revoked or its Wi-Fi
+    /// access turned off ends the capture like the opt-in does (the gate only checked the request when it came in).</param>
+    public async Task Listen(string? deviceId, string? widget, HttpResponse response, CancellationToken ct, Func<bool>? stillAuthorized = null)
     {
-        if (!_config.Get().Controls.AllowListening || !OperatingSystem.IsWindows()) { response.StatusCode = 403; return; }
+        // Windows (loopback) and Linux (the default output's monitor, PipeWire only); off until the desktop opt-in
+        var initial = _config.Get();
+        var authorized = stillAuthorized ?? (() => true);
+        if (!MayListen(initial, deviceId, widget) || !authorized()) { response.StatusCode = 403; return; }
         if (!await _listeners.WaitAsync(0, ct)) { response.StatusCode = 429; return; }
+        // only Windows picks an output: elsewhere the setting is not read, and the default output is captured
+        var device = ChosenOutput(initial);
+        var silence = SilenceSpeakersWanted(initial, deviceId, widget);
+        bool StillWanted() { var now = _config.Get(); return MayListen(now, deviceId, widget) && ChosenOutput(now) == device && SilenceSpeakersWanted(now, deviceId, widget) == silence; }
+        // turning the opt-in off, removing the widget, toggling silenceSpeakers, choosing another output or revoking the
+        // phone's access ends the capture within a second
+        using var listening = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var watch = Task.Run(async () =>
+        {
+            try
+            {
+                while (!listening.IsCancellationRequested)
+                {
+                    await Task.Delay(ListenCheckMs, listening.Token);
+                    // the phone's access is asked here, once a second, and not per packet: it checks the key each time
+                    if (!StillWanted() || !authorized()) { listening.Cancel(); return; }
+                }
+            }
+            catch (OperationCanceledException) { }
+        });
         try
         {
-            response.ContentType = "application/x-ndjson";
-            await foreach (var packet in _native.Listen(ct))
+            if (await _native.ListenUnavailableReasonAsync(listening.Token) is { } unavailable)
             {
-                if (!_config.Get().Controls.AllowListening) break;
-                await response.WriteAsync(JsonSerializer.Serialize(packet, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }) + "\n", ct);
-                await response.Body.FlushAsync(ct);
+                _log.LogWarning("listen to PC audio: {Msg}", unavailable);
+                response.StatusCode = 503;
+                response.ContentType = "text/plain; charset=utf-8";
+                await response.WriteAsync(unavailable, listening.Token);
+                return;
+            }
+            if (silence) await _silenceRecovery.WaitAsync(listening.Token);
+            var acquired = default(IAsyncDisposable);
+            try { if (silence) acquired = await _silenceSink.AcquireAsync(listening.Token, _native.InvalidateListenTarget); }
+            // recovery inside a failed acquisition can restore the speakers and remove the virtual sink without a lease
+            finally { if (silence) _native.InvalidateListenTarget(); }
+            await using var silentLease = acquired;
+            if (!StillWanted() || !authorized()) { response.StatusCode = 403; return; }
+            var sentAny = false;
+            await foreach (var packet in _native.Listen(device, listening.Token).WithCancellation(listening.Token))
+            {
+                if (!StillWanted()) break;
+                if (!sentAny)
+                {
+                    response.ContentType = "application/x-ndjson";
+                    sentAny = true;
+                }
+                // the listening token, not only the request's: a phone that stops reading must not keep the capture
+                // waiting on a blocked write once the opt-in is off
+                await response.WriteAsync(JsonSerializer.Serialize(packet, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase }) + "\n", listening.Token);
+                await response.Body.FlushAsync(listening.Token);
+            }
+            if (!sentAny && !listening.IsCancellationRequested && !response.HasStarted)
+            {
+                var msg = "Listen to PC audio capture could not start.";
+                _log.LogWarning("listen to PC audio: {Msg}", msg);
+                response.StatusCode = 503;
+                response.ContentType = "text/plain; charset=utf-8";
+                await response.WriteAsync(msg, listening.Token);
             }
         }
-        finally { _listeners.Release(); }
+        catch (OperationCanceledException) when (listening.IsCancellationRequested && !ct.IsCancellationRequested) { } // turned off
+        catch (ListenDeviceUnavailableException ex) when (!response.HasStarted)
+        {
+            // no fallback: another output would send sound the user did not choose
+            _log.LogWarning("listen to PC audio: {Msg}", ex.Message);
+            response.StatusCode = 503;
+            if (ex.ClientMessage is { } message && !listening.IsCancellationRequested)
+            {
+                response.ContentType = "text/plain; charset=utf-8";
+                await response.WriteAsync(message, listening.Token);
+            }
+        }
+        finally
+        {
+            listening.Cancel();
+            try { await watch; } catch { }
+            _listeners.Release();
+        }
     }
+
+    private static string ChosenOutput(AgentConfig c) => OperatingSystem.IsWindows() ? c.Controls.ListenDevice : "";
+
+    /// <summary>How often a listening stream checks that the opt-in is still on and the widget still shown.</summary>
+    internal int ListenCheckMs { get; init; } = 1000;
+
+    /// <summary>Brings the equalizer back after an agent or sound-server restart when it was on (called once from Program).</summary>
+    internal void RestoreEqualizer() =>
+        _ = Task.Run(() => { try { if (EqualizerShown(_config.Get())) _equalizer.RestoreIfWanted(); } catch (Exception ex) { _log.LogDebug(ex, "Equalizer restore failed"); } });
+
+    /// <summary>Restores the computer's default audio sink on Linux if an earlier agent run died while silencing speakers.</summary>
+    internal void RecoverSilenceSink() =>
+        _silenceRecovery = Task.Run(async () => { try { await _silenceSink.RecoverOnStartupAsync(); } catch (Exception ex) { _log.LogDebug(ex, "Silence sink recovery failed"); } });
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -506,6 +982,7 @@ public sealed partial class ControlDeck : BackgroundService
         lock (_state) foreach (var player in _fades.Keys.ToArray()) RestoreFade(player);
         _tasks.Dispose();
         DisposeMixer();
+        _silenceSink.Dispose();
         _native.Dispose();
         _logos.Dispose();
     }

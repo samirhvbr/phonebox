@@ -1,8 +1,68 @@
-import { $, LOCALE, cfg, h, ringSvg, safeFetch, sizeCanvas, store } from '../main.js';
+import { $, API, LOCALE, PANEL_HEADERS, PREVIEW, cfg, h, ringSvg, safeFetch, sizeCanvas, store } from '../main.js';
 
 // ---------------------------------------------------------------- more widgets: helpers
+/** The widget's "Hide when ..." option (autoHide) (off by default): a widget with nothing to show hides itself, the way the Discord
+ *  bar does, and the page gives its cells to a neighbour (reflowPage; the widget's "Give its space to" picks which one).
+ *  The settings preview keeps it in place so the layout can still be arranged. Returns a function: call it with
+ *  true when there is nothing to show and with false when there is something. */
+export function emptyHider({ o, box, reflow }) {
+  const can = o.autoHide === true && !!reflow && !PREVIEW;
+  return (empty) => {
+    if (!can) return;
+    const on = !!empty;
+    if (box.hidden === on) return;
+    box.hidden = on;
+    // later: the first call can come while the widget is being created, before the page knows it is there
+    queueMicrotask(reflow);
+  };
+}
+
+const PICTURE_RETRY_MS = 60_000;
+// over USB the app gives the agent 4 s less than this, which must still be more than the agent gives the server (8 s)
+export const PICTURE_TIMEOUT_MS = 15_000;
+/** Pictures the agent serves, the last `max` kept as object URLs. Returns a function: call it with the picture's key and its
+ *  path under the API. Its answer has `url` once loaded, `ready` (a promise of the URL, or of null) and `failedAt`; a
+ *  failed picture is asked for again after a minute. */
+export function agentPictures(max) {
+  const pictures = new Map();
+  return (key, path) => {
+    const kept = pictures.get(key);
+    if (kept && !(kept.failedAt && Date.now() - kept.failedAt > PICTURE_RETRY_MS)) {
+      pictures.delete(key); // the last one used goes to the end, the first one is dropped when there are too many
+      pictures.set(key, kept);
+      return kept;
+    }
+    const entry = { url: null, failedAt: 0, ready: null };
+    // fetch, not <img src>: only the panel's own requests carry its header, so a Custom HTML widget can't read the pictures
+    const ctl = new AbortController();
+    const picture = fetch(API + path, { cache: 'no-store', signal: ctl.signal, headers: { ...PANEL_HEADERS, 'X-PhoneBox-Timeout': String(PICTURE_TIMEOUT_MS) } })
+      .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.blob(); });
+    // as in api(): the deadline rejects by itself, since aborting doesn't always settle a body that stalled half-way
+    let late;
+    const deadline = new Promise((_, fail) => { late = setTimeout(() => { ctl.abort(); fail(new Error('timeout')); }, PICTURE_TIMEOUT_MS); });
+    entry.ready = Promise.race([picture, deadline])
+      .then((blob) => { entry.url = URL.createObjectURL(blob); return entry.url; })
+      .catch(() => { entry.failedAt = Date.now(); return null; })
+      .finally(() => clearTimeout(late));
+    pictures.set(key, entry);
+    if (pictures.size > max) {
+      const [oldest, dropped] = pictures.entries().next().value;
+      pictures.delete(oldest);
+      dropped.ready.then((url) => { if (url) URL.revokeObjectURL(url); });
+    }
+    return entry;
+  };
+}
+
 export const inflight = {};
-/** fetch() + JSON with a localStorage cache; returns stale data when offline. */
+// The old copies cached() handed back because the refresh failed. A widget that shows one returns fresh(d) from its
+// every() load, so a panel that started before its network was up retries within a minute instead of showing stale
+// prices or rates for the whole interval.
+const staleAnswers = new WeakSet();
+export const fresh = (data) => !staleAnswers.has(data);
+const staleDaily = new Set();
+export const dailyFresh = (key) => !staleDaily.has(key);
+/** fetch() + JSON with a localStorage cache; returns stale data when offline (fresh() tells it apart). */
 export function cached(key, url, maxAgeMs) {
   const c = store.get('nc:' + key, null);
   if (c && Date.now() - c.at < maxAgeMs) return Promise.resolve(c.data);
@@ -16,7 +76,76 @@ export function cached(key, url, maxAgeMs) {
     .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); });
   inflight[key] = Promise.race([request, deadline])
     .then((data) => { store.set('nc:' + key, { at: Date.now(), data }); return data; })
-    .catch((e) => { if (c) return c.data; throw e; })
+    .catch((e) => {
+      if (!c) throw e;
+      if (c.data && typeof c.data === 'object') staleAnswers.add(c.data);
+      return c.data;
+    })
+    .finally(() => { clearTimeout(timer); delete inflight[key]; });
+  return inflight[key];
+}
+
+
+// The agent's feed proxy gives the central banks 18 s; the panel waits a little longer, never more than 20 s.
+const PROVIDER_WAIT_MS = 20_000;
+
+/** Fetches and caches validated text responses for a bounded interval; stale data is marked for retry. */
+export function cachedText(key, url, maxAgeMs, validate = null) {
+  const cacheKey = 'nc:' + key;
+  const c = store.get(cacheKey, null);
+  const cachedData = typeof c?.data?.text === 'string' ? c.data : null;
+  if (cachedData && c.url === url && Date.now() - c.at < maxAgeMs) return Promise.resolve(cachedData);
+  if (inflight[key]) return inflight[key];
+  const ctl = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => { ctl.abort(); reject(new Error('timeout')); }, PROVIDER_WAIT_MS);
+  });
+  const request = safeFetch(url, { signal: ctl.signal })
+    .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+    .then((text) => {
+      if (validate) validate(text);
+      return { text };
+    });
+  inflight[key] = Promise.race([request, deadline])
+    .then((data) => { store.set(cacheKey, { at: Date.now(), url, data }); return data; })
+    .catch((e) => {
+      if (cachedData) { staleAnswers.add(cachedData); return cachedData; }
+      throw e;
+    })
+    .finally(() => { clearTimeout(timer); delete inflight[key]; });
+  return inflight[key];
+}
+
+/** Fetches a provider history at most once per local calendar day after a successful response. */
+export function cachedDaily(key, url, responseType = 'json', validate = null) {
+  const now = new Date();
+  const day = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+  const cacheKey = 'nc:' + key;
+  const c = store.get(cacheKey, null);
+  if (c?.day === day && c.data) { staleDaily.delete(key); return Promise.resolve(c.data); }
+  if (inflight[key]) return inflight[key];
+  // Do not cache an attempt before it succeeds: transient network/provider failures must be retryable.
+  const ctl = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => { ctl.abort(); reject(new Error('timeout')); }, PROVIDER_WAIT_MS);
+  });
+  const request = safeFetch(url, { signal: ctl.signal })
+    .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return responseType === 'text' ? r.text() : r.json(); });
+  inflight[key] = Promise.race([request, deadline])
+    .then((data) => {
+      if (validate) validate(data);
+      store.set(cacheKey, { day, data });
+      staleDaily.delete(key);
+      return data;
+    })
+    .catch((e) => {
+      // Keep any older successful cache untouched, but expose its stale status so the widget retries soon.
+      if (c?.data) { staleDaily.add(key); return c.data; }
+      staleDaily.delete(key);
+      throw e;
+    })
     .finally(() => { clearTimeout(timer); delete inflight[key]; });
   return inflight[key];
 }

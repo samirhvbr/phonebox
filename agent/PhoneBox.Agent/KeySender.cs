@@ -6,9 +6,9 @@ namespace PhoneBox.Agent;
 /// Sends key combinations and text to the computer for shortcut keys and macros: "ctrl+shift+m", "win+d", "f13",
 /// "playpause"; several combos separated by commas are pressed one after another.
 ///  - Windows: SendInput.
-///  - Linux: xdotool (X11) or wtype (Wayland).
-///  - macOS: System Events via osascript (needs the Accessibility permission for the agent). The mouse (Trackpad
-///    widget) is Quartz events, see Unix/MacMouse.cs.
+///  - Linux: xdotool (X11), or wtype then ydotool (Wayland; KDE Plasma and GNOME need ydotool), xdotool only when neither is installed.
+///  - macOS: key combinations through System Events via osascript; text and the mouse (Trackpad widget) as Quartz
+///    events in-process, see Unix/MacKeyboard.cs and Unix/MacMouse.cs. All need the Accessibility permission.
 /// </summary>
 public static class KeySender
 {
@@ -110,13 +110,17 @@ public static class KeySender
         ["numpaddecimal"] = (0x6E, "KP_Decimal", 65), ["numpaddivide"] = (0x6F, "KP_Divide", 75),
         // Windows has no key code of its own for the keypad's Enter: it is VK_RETURN with the extended flag (WinExtended)
         ["numpadenter"] = (0x0D, "KP_Enter", 76),
+        // the keypad's Num Lock (the Numpad widget, #909). A Mac keyboard has none: Clear sits in its place and does
+        // something else, so it is refused there rather than pressed as another key
+        ["numlock"] = (0x90, "Num_Lock", -1),
     };
 
     /// <summary>
     /// Keys that Windows tells apart from another key only by the "extended" flag: the keypad's Enter (VK_RETURN, like the
-    /// main Enter) and its / (whose scan code is the main / key's).
+    /// main Enter) and its / (whose scan code is the main / key's). Num Lock is sent with the flag too, as Windows' own
+    /// keyboard sends it: its scan code without the flag is Pause's.
     /// </summary>
-    internal static bool WinExtended(string k) => k is "numpadenter" or "numpaddivide";
+    internal static bool WinExtended(string k) => k is "numpadenter" or "numpaddivide" or "numlock";
 
     public static void SendKeys(string spec)
     {
@@ -140,6 +144,75 @@ public static class KeySender
         _ => (byte)char.ToUpperInvariant(k[0]),
     };
 
+    // SendInput's KEYBDINPUT.dwFlags
+    internal const uint KeyEventExtended = 0x1, KeyEventUp = 0x2, KeyEventScanCode = 0x8;
+
+    /// <summary>
+    /// How long a combo's keys stay down. A game that polls the keyboard once per frame never sees a key that went down
+    /// and up in the same SendInput batch (#1647); 40 ms spans a few frames at 60 Hz and is still unnoticeable in an app.
+    /// It is per combo, not per key, so a long combo stays short.
+    /// </summary>
+    internal const int KeyHoldMs = 40;
+
+    /// <summary>One keyboard event for SendInput: virtual key (0 for a scan-code event), scan code and the flags above.</summary>
+    internal readonly record struct WinKeyEvent(ushort Vk, ushort Scan, uint Flags);
+
+    // arrows, Home/End, Insert/Delete, PageUp/PageDown and the left Windows key need the "extended" flag
+    private static bool Extended(byte vk) => vk is >= 0x21 and <= 0x2E or 0x5B;
+
+    /// <summary>
+    /// The event for one key. The scan code is always filled in: raw-input apps tell keys apart (and left from right) by
+    /// it, and 0 is no key at all. <paramref name="scanOf"/> is MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX), which marks the
+    /// media keys and the right-hand Ctrl / Alt with E0; the arrows and the Home/End block share their codes with the
+    /// keypad, so they still come from the list above. With <paramref name="scanCodes"/> the virtual key is left out and
+    /// the event is flagged as a hardware scan code (the extended ones as the E0 prefix), which is what a game that reads
+    /// raw scan codes expects; a key with no scan code on this layout stays a virtual-key event.
+    /// </summary>
+    internal static WinKeyEvent MakeKeyEvent(byte vk, bool up, bool forceExtended, bool scanCodes, Func<byte, uint> scanOf)
+    {
+        var sc = scanOf(vk);
+        if (scanCodes && vk == 0x2C) sc = 0xE037; // Print Screen: Windows maps it to the 0x54 of Alt+PrintScreen (SysRq); the key itself is E0 37
+        // a key the keyboard layout has no physical key for maps to scan code 0, which as a scan-code event is no key at all:
+        // that one stays a virtual-key event
+        if ((sc & 0xFF) == 0) scanCodes = false;
+        var extended = forceExtended || Extended(vk) || (sc >> 8) is 0xE0 or 0xE1;
+        var flags = (up ? KeyEventUp : 0u) | (extended ? KeyEventExtended : 0u) | (scanCodes ? KeyEventScanCode : 0u);
+        return new WinKeyEvent(scanCodes ? (ushort)0 : vk, (ushort)(sc & 0xFF), flags);
+    }
+
+    /// <summary>The events that press a combo (keys in the order given) or release it (in reverse, as a hand would).</summary>
+    internal static List<WinKeyEvent> WinKeyEvents(List<string> combo, bool up, bool scanCodes, Func<byte, uint> scanOf)
+    {
+        var events = combo.Select(k => MakeKeyEvent(WinVk(k), up, WinExtended(k), scanCodes, scanOf)).ToList();
+        if (up) events.Reverse();
+        return events;
+    }
+
+    /// <summary>
+    /// Presses a combo: all the downs in one batch, a pause, all the ups. The ups are sent however the downs went (an
+    /// exception included), so a key never stays down. True when Windows took every event.
+    /// </summary>
+    internal static bool PressCombo(IReadOnlyList<WinKeyEvent> downs, IReadOnlyList<WinKeyEvent> ups, Func<IReadOnlyList<WinKeyEvent>, int> send, Action<int> sleep)
+    {
+        var sentDown = 0;
+        var released = false;
+        var unknown = true; // true while the downs may have gone out without us knowing (the send threw)
+        try
+        {
+            sentDown = send(downs);
+            unknown = false;
+            if (sentDown <= 0) return false; // refused outright (a window of a higher integrity level, say): nothing is down
+            sleep(KeyHoldMs);
+        }
+        finally
+        {
+            // also after a partial batch or an exception: the keys that did go down must come up, and a key-up for one
+            // that did not is harmless
+            if (sentDown > 0 || unknown) released = send(ups) == ups.Count;
+        }
+        return sentDown == downs.Count && released;
+    }
+
 #if WINDOWS
     private static void Send(List<string> combo) => SendCombo(combo);
 
@@ -150,14 +223,26 @@ public static class KeySender
     internal static bool NudgeInput() =>
         SendInput(1, [new INPUT { type = 0 /* MOUSE */, u = new InputUnion { mi = new MOUSEINPUT { dwFlags = 1 /* MOVE, by 0 */ } } }], Marshal.SizeOf<INPUT>()) == 1;
 
-    /// <summary>Presses one parsed combo; false when Windows took none or only part of the input.</summary>
-    public static bool SendCombo(List<string> combo)
+    /// <summary>
+    /// Presses one parsed combo: every key down, held for <see cref="KeyHoldMs"/>, then every key up. False when Windows
+    /// took none or only part of the input.
+    /// </summary>
+    public static bool SendCombo(List<string> combo) => SendCombo(combo, scanCodes: false);
+
+    /// <summary>
+    /// <paramref name="scanCodes"/> sends hardware scan codes instead of virtual keys (the App console's game mode, #1647):
+    /// a game that reads the keyboard through raw scan codes ignores events that carry only a virtual key.
+    /// </summary>
+    public static bool SendCombo(List<string> combo, bool scanCodes) =>
+        PressCombo(WinKeyEvents(combo, up: false, scanCodes, ScanOf), WinKeyEvents(combo, up: true, scanCodes, ScanOf), SendEvents, Thread.Sleep);
+
+    private static uint ScanOf(byte vk) => MapVirtualKeyW(vk, 4);
+
+    /// <summary>One SendInput call; how many events Windows took.</summary>
+    private static int SendEvents(IReadOnlyList<WinKeyEvent> events)
     {
-        var keys = combo.Select(k => (Vk: WinVk(k), Extended: WinExtended(k))).ToList();
-        var inputs = new List<INPUT>();
-        foreach (var (vk, ext) in keys) inputs.Add(Key(vk, false, ext));
-        foreach (var (vk, ext) in Enumerable.Reverse(keys)) inputs.Add(Key(vk, true, ext));
-        return SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>()) == inputs.Count;
+        var inputs = events.Select(e => new INPUT { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wVk = e.Vk, wScan = e.Scan, dwFlags = e.Flags } } }).ToArray();
+        return (int)SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
 
     public static void TypeText(string text) => TryTypeText(text, CancellationToken.None);
@@ -175,21 +260,11 @@ public static class KeySender
         return SendInput((uint)inputs.Count, inputs.ToArray(), Marshal.SizeOf<INPUT>()) == inputs.Count;
     }
 
-    // arrows, Home/End, Insert/Delete, PageUp/PageDown and the right-hand keys need the "extended" flag
-    private static bool Extended(byte vk) => vk is >= 0x21 and <= 0x2E or 0x5B;
-
-    private static INPUT Key(byte vk, bool up, bool forceExtended = false)
+    /// <summary>A virtual-key event as SendInput takes it (the Enter of typed text).</summary>
+    private static INPUT Key(byte vk, bool up)
     {
-        // the scan code too: raw-input apps tell keys apart (and left from right) by it, and 0 is no key at all.
-        // MAPVK_VK_TO_VSC_EX marks the media keys with E0; the arrows and the Home/End block share their codes with
-        // the keypad, so they still come from the list above.
-        var sc = MapVirtualKeyW(vk, 4);
-        var extended = forceExtended || Extended(vk) || (sc >> 8) is 0xE0 or 0xE1;
-        return new()
-        {
-            type = 1,
-            u = new InputUnion { ki = new KEYBDINPUT { wVk = vk, wScan = (ushort)(sc & 0xFF), dwFlags = (up ? 2u : 0u) | (extended ? 1u : 0u) } },
-        };
+        var e = MakeKeyEvent(vk, up, forceExtended: false, scanCodes: false, ScanOf);
+        return new() { type = 1, u = new InputUnion { ki = new KEYBDINPUT { wVk = e.Vk, wScan = e.Scan, dwFlags = e.Flags } } };
     }
 
     private static INPUT Unicode(char ch, bool up) => new()
@@ -200,6 +275,7 @@ public static class KeySender
 
     [DllImport("user32.dll")] private static extern uint MapVirtualKeyW(uint code, uint mapType);
     [DllImport("user32.dll", SetLastError = true)] private static extern uint SendInput(uint count, INPUT[] inputs, int size);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [StructLayout(LayoutKind.Sequential)] private struct INPUT { public uint type; public InputUnion u; }
     [StructLayout(LayoutKind.Explicit)] private struct InputUnion { [FieldOffset(0)] public MOUSEINPUT mi; [FieldOffset(0)] public KEYBDINPUT ki; }
     [StructLayout(LayoutKind.Sequential)] private struct KEYBDINPUT { public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public nint dwExtraInfo; }
@@ -270,20 +346,54 @@ public static class KeySender
         INPUT[] inputs = [MouseInput(0, 0, 0, MOUSEEVENTF_LEFTUP)];
         SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
     }
-    /// <summary>The Trackpad widget's multi-finger gestures are a macOS feature; elsewhere they are ignored.</summary>
+
+    private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000, MOUSEEVENTF_ABSOLUTE = 0x8000;
+
+    /// <summary>To a pixel of <see cref="DisplayLayout"/>'s desktop; drags while the button is down.</summary>
+    public static void MouseMoveTo(int x, int y)
+    {
+        if (TestMouseSink is not null) { TestMouseSink(new MouseCall("moveto", x, y, 0)); return; }
+        if (DisplayLayout.Area(0) is not { } desk) return;
+        // absolute moves run from 0 to 65535 across the whole virtual desktop
+        var nx = (int)Math.Round((x - desk.X) * 65535.0 / Math.Max(desk.Width - 1, 1));
+        var ny = (int)Math.Round((y - desk.Y) * 65535.0 / Math.Max(desk.Height - 1, 1));
+        INPUT[] inputs = [MouseInput(nx, ny, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK)];
+        // with displays at different scaling Windows converts the move by the display the pointer leaves: put it on the pixel
+        DisplayLayout.InPhysicalPixels(() =>
+        {
+            SendInput((uint)inputs.Length, inputs, Marshal.SizeOf<INPUT>());
+            SetCursorPos(x, y);
+        });
+    }
+    /// <summary>The Trackpad widget's multi-finger gestures act on macOS and Linux; on Windows they are ignored.</summary>
     public static bool MouseGesture(string type, Action<Exception>? onFailure = null)
     {
         if (TestMouseSink is not null) { TestMouseSink(new MouseCall(type, 0, 0, 0)); return true; }
         return false;
     }
-#else
-    /// <summary>Presses one parsed combo; false when xdotool or wtype failed (macOS throws when it refuses).</summary>
-    public static bool SendCombo(List<string> combo) => Send(combo);
 
-    private static bool Send(List<string> combo)
+    /// <summary>Whether a gesture does something here, so the phone vibrates for one: never on Windows.</summary>
+    public static bool GesturesWork => false;
+
+    /// <summary>Whether two-finger scrolling goes through a touchpad, so the phone leaves coasting to the desktop: not on Windows.</summary>
+    public static bool TouchpadScrollWorks => false;
+
+    /// <summary>A two-finger scroll as touchpad scrolling; false: send wheel steps instead (always, on Windows).</summary>
+    public static bool TouchpadScroll(int dx, int dy) => false;
+
+    /// <summary>The Trackpad is in use (Linux keeps its virtual touchpad ready).</summary>
+    public static void TrackpadUsed(bool byRequest) { }
+
+    /// <summary>The last Trackpad socket closed (Linux removes its virtual touchpad).</summary>
+    public static void TrackpadClosed() { }
+
+    /// <summary>The agent stops (Linux removes its virtual touchpad).</summary>
+    public static void TrackpadStopping() { }
+#else
+    /// <summary>Presses one parsed combo; false when xdotool, wtype or ydotool failed (macOS throws when it refuses).</summary>
+    public static bool SendCombo(List<string> combo)
     {
         if (OperatingSystem.IsMacOS()) { MacKeystroke(combo); return true; }
-        // X11: xdotool; Wayland: wtype
         var x = string.Join("+", combo.Select(k => k switch
         {
             "win" => "super", "ctrl" or "shift" or "alt" => k,
@@ -291,49 +401,138 @@ public static class KeySender
             _ when k[0] == 'f' && k.Length > 1 => k.ToUpperInvariant(),
             _ => k,
         }));
-        if (Sh.Which("xdotool") is not null && Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is null) return Sh.Run("xdotool", "key", "--clearmodifiers", x) is not null;
-        if (Sh.Which("wtype") is not null)
-        {
-            var args = new List<string>();
-            var mods = combo.Where(Modifiers.Contains).Select(m => m == "win" ? "logo" : m).ToList();
-            foreach (var m in mods) args.AddRange(["-M", m]);
-            var key = combo.FirstOrDefault(k => !Modifiers.Contains(k));
-            if (key is not null) args.AddRange(["-k", Special.TryGetValue(key, out var s) ? s.X : key]);
-            foreach (var m in Enumerable.Reverse(mods)) args.AddRange(["-m", m]);
-            return Sh.Run("wtype", [.. args]) is not null;
-        }
-        if (Sh.Which("xdotool") is not null) return Sh.Run("xdotool", "key", "--clearmodifiers", x) is not null;
-        throw new InvalidOperationException("sending keys needs xdotool (X11) or wtype (Wayland)");
+        ToolRun Run(string tool, params string[] args) => RunTool(tool, args, TimeSpan.FromSeconds(2), CancellationToken.None).Run;
+        if (!OnWayland() && FindTool("xdotool") is not null) return Run("xdotool", "key", "--clearmodifiers", x) == ToolRun.Ok;
+        var y = YdotoolCombo(combo);
+        return RunOnWayland(() => Run("wtype", WtypeArgs(combo)), y is null ? null : () => Run("ydotool", "key", y),
+            () => Run("xdotool", "key", "--clearmodifiers", x), "sending keys",
+            "ydotool can't press media keys, F13-F24 or keypad keys");
     }
 
-    public static void TypeText(string text) => TryTypeText(text, CancellationToken.None);
+    private static void Send(List<string> combo)
+    {
+        if (!SendCombo(combo)) throw new InvalidOperationException("the computer refused the key press");
+    }
+
+    internal enum ToolRun { Ok, Failed, TimedOut, Missing }
+
+    // Seams for the tests of which tool runs and in what order
+    internal static Func<string, string?> FindTool = Sh.Which;
+    internal static Func<bool> OnWayland = () => Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is not null;
+    internal static Func<string, string[], TimeSpan, CancellationToken, (ToolRun Run, string Output)> RunTool = RunProcess;
+
+    private static (ToolRun, string) RunProcess(string tool, string[] args, TimeSpan timeout, CancellationToken ct)
+    {
+        if (FindTool(tool) is not { } path) return (ToolRun.Missing, "");
+        var psi = new System.Diagnostics.ProcessStartInfo(path);
+        foreach (var a in args) psi.ArgumentList.Add(a);
+        try
+        {
+            var r = Task.Run(() => ToolProcess.RunAsync(psi, timeout, ct)).GetAwaiter().GetResult();
+            return (r.ExitCode == 0 ? ToolRun.Ok : ToolRun.Failed, r.Output + r.Error);
+        }
+        catch (TimeoutException) { return (ToolRun.TimedOut, ""); }
+        catch (Exception e) when (e is IOException or System.ComponentModel.Win32Exception) { return (ToolRun.Failed, ""); }
+    }
 
     /// <summary>
-    /// Types the text; false when the tool failed (macOS throws when it refuses). The tool gets time for the whole text
-    /// (xdotool types a character every 8 ms) and is killed when <paramref name="ct"/> is cancelled.
+    /// Wayland (or X11 without xdotool): wtype (wlroots), then ydotool (KDE Plasma and GNOME: KWin 6 and Mutter don't
+    /// advertise zwp_virtual_keyboard_manager_v1 to ordinary clients, so wtype fails there, and xdotool has no way in). A tool that timed out may have typed already, so nothing runs after it. xdotool runs
+    /// only when neither wtype nor ydotool is installed: on GNOME it exits 0 having typed nothing.
+    /// <paramref name="ydotool"/> is null when ydotool can't do this input, <paramref name="ydotoolCannot"/> says why.
+    /// </summary>
+    private static bool RunOnWayland(Func<ToolRun> wtype, Func<ToolRun>? ydotool, Func<ToolRun> xdotool, string what, string ydotoolCannot)
+    {
+        var hasWtype = FindTool("wtype") is not null;
+        var hasYdotool = FindTool("ydotool") is not null;
+        if (hasWtype)
+        {
+            var w = wtype();
+            if (w == ToolRun.Ok) return true;
+            if (w == ToolRun.TimedOut || !hasYdotool) return false;
+        }
+        if (hasYdotool)
+        {
+            if (!YdotoolUsable()) throw new InvalidOperationException(YdotoolUnusable);
+            if (ydotool is null) throw new InvalidOperationException(ydotoolCannot);
+            return ydotool() == ToolRun.Ok;
+        }
+        if (FindTool("xdotool") is not null) return xdotool() == ToolRun.Ok;
+        throw new InvalidOperationException(what + " needs xdotool (X11), or wtype or ydotool (Wayland)");
+    }
+
+    private const string YdotoolUnusable = "ydotool doesn't work here: PhoneBox uses ydotool 0.1.x, with write access to /dev/uinput";
+
+    // ydotool sends key positions of a US keyboard: on other layouts some keys differ (AZERTY a/q; UK @ " # ~ \ |).
+    // Keys are not mapped through the active layout; letters and digits match on QWERTY layouts such as US and UK.
+    // shortcut: only ydotool 0.1.x (Ubuntu 24.04, tested) is used. 1.x takes numeric key codes and reads escapes in
+    // text, so it is skipped until someone can test it; its "type --help" is the one that lists --escape.
+    internal static bool YdotoolOk;
+
+    private static bool YdotoolUsable()
+    {
+        if (YdotoolOk) return true;
+        var (_, help) = RunTool("ydotool", ["type", "--help"], TimeSpan.FromSeconds(3), CancellationToken.None);
+        // only a yes is kept: right after login /dev/uinput may not be ready yet
+        return YdotoolOk = help.Contains("--key-delay") && !help.Contains("--escape");
+    }
+
+    /// <summary>ydotool 0.1.x types only these: it stops at any other character and still exits 0.</summary>
+    internal static bool YdotoolCanType(string text) => text.All(c => c is '\n' or '\t' or (>= ' ' and <= '~'));
+
+    private static string[] WtypeArgs(List<string> combo)
+    {
+        var args = new List<string>();
+        var mods = combo.Where(Modifiers.Contains).Select(m => m == "win" ? "logo" : m).ToList();
+        foreach (var m in mods) args.AddRange(["-M", m]);
+        var key = combo.FirstOrDefault(k => !Modifiers.Contains(k));
+        if (key is not null) args.AddRange(["-k", Special.TryGetValue(key, out var s) ? s.X : key]);
+        foreach (var m in Enumerable.Reverse(mods)) args.AddRange(["-m", m]);
+        return [.. args];
+    }
+
+    /// <summary>
+    /// A combo in ydotool 0.1.x's key names ("ctrl+c"), or null when it has no name for one of the keys. ydotool 0.1.x
+    /// reads a name it does not know as its first letter and exits 0, so a wrong name would press the wrong key.
+    /// </summary>
+    internal static string? YdotoolCombo(List<string> combo)
+    {
+        var names = combo.Select(k => k switch
+        {
+            "ctrl" or "shift" or "alt" => k, "win" => "super",
+            "enter" or "tab" or "esc" or "backspace" or "delete" or "insert" or "home" or "end" or "pageup" or "pagedown"
+                or "up" or "down" or "left" or "right" => k,
+            "printscreen" => "sysrq",
+            "space" => " ", "minus" => "-", "equals" => "=", "comma" => ",", "period" => ".", "slash" => "/", "semicolon" => ";",
+            "bracketleft" => "[", "bracketright" => "]",
+            _ when k.Length == 1 && char.IsAsciiLetterOrDigit(k[0]) => k,
+            _ when k[0] == 'f' && int.TryParse(k[1..], out var n) && n is >= 1 and <= 12 => k,
+            _ => null, // media keys, F13-F24 and the keypad have no name in 0.1.x
+        }).ToList();
+        return names.Contains(null) ? null : string.Join("+", names);
+    }
+
+    public static void TypeText(string text)
+    {
+        if (!TryTypeText(text, CancellationToken.None)) throw new InvalidOperationException("the computer refused the typing");
+    }
+
+    /// <summary>
+    /// Types the text; false when the tool failed or <paramref name="ct"/> stopped it (macOS throws when it refuses). The
+    /// tool gets time for the whole text (xdotool types a character every 8 ms, ydotool 0.1.x every 12 ms) and is killed
+    /// when <paramref name="ct"/> is cancelled.
     /// </summary>
     public static bool TryTypeText(string text, CancellationToken ct)
     {
         var timeout = TimeSpan.FromMilliseconds(3000 + 20L * text.Length);
-        bool Run(string tool, params string[] args)
-        {
-            var path = Sh.Which(tool);
-            if (path is null) return false;
-            var psi = new System.Diagnostics.ProcessStartInfo(path);
-            foreach (var a in args) psi.ArgumentList.Add(a);
-            try { return ToolProcess.RunAsync(psi, timeout, ct).GetAwaiter().GetResult().ExitCode == 0; }
-            catch (TimeoutException) { return false; }
-        }
-        if (OperatingSystem.IsMacOS())
-        {
-            if (!Run("osascript", "-e", $"tell application \"System Events\" to keystroke \"{text.Replace("\\", "\\\\").Replace("\"", "\\\"")}\""))
-                throw new InvalidOperationException(AccessibilityHint);
-            return true;
-        }
-        if (Sh.Which("xdotool") is not null && Environment.GetEnvironmentVariable("WAYLAND_DISPLAY") is null) return Run("xdotool", "type", "--delay", "8", "--", text);
-        if (Sh.Which("wtype") is not null) return Run("wtype", "--", text);
-        if (Sh.Which("xdotool") is not null) return Run("xdotool", "type", "--delay", "8", "--", text);
-        throw new InvalidOperationException("typing needs xdotool (X11) or wtype (Wayland)");
+        ToolRun Run(string tool, params string[] args) => RunTool(tool, args, timeout, ct).Run;
+        // Quartz events carrying the text itself: independent of the keyboard layout, and no helper process (#706)
+        if (OperatingSystem.IsMacOS()) return MacKeyboard.TypeText(text, ct);
+        if (!OnWayland() && FindTool("xdotool") is not null) return Run("xdotool", "type", "--delay", "8", "--", text) == ToolRun.Ok;
+        var lf = text.Replace("\r\n", "\n"); // clipboard text can have Windows line endings, and ydotool can't type \r
+        return RunOnWayland(() => Run("wtype", "--", text), YdotoolCanType(lf) ? () => Run("ydotool", "type", "--", lf) : null,
+            () => Run("xdotool", "type", "--delay", "8", "--", text), "typing",
+            "ydotool types only ASCII: letters, digits, punctuation, tab and new lines");
     }
 
     private static void MacKeystroke(List<string> combo)
@@ -398,25 +597,76 @@ public static class KeySender
     {
         lock (UnixSendLock)
         {
-            FlushUnixMove();
+            // as with xdotool before: a pending move that failed does not stop the action after it (a click or a release
+            // must never be lost, or a button stays held, and a scroll's second axis must still go); the action reports
+            // its own failure, and the next move tries again
+            try { FlushUnixMove(); }
+            catch (InvalidOperationException) { }
             UnixMouse(args);
         }
     }
 
+    /// <summary>
+    /// Runs one mouse action, given in xdotool's words. X11: xdotool. Wayland (KDE Plasma, GNOME, wlroots): xdotool
+    /// reaches only XWayland windows, so the action goes through ydotool (uinput, with its ydotoold service), the tool
+    /// that already sends keys there; X11 without xdotool uses ydotool too when it is installed.
+    /// </summary>
     private static void UnixMouse(params string[] args)
     {
-        var xdotool = Sh.Which("xdotool");
-        if (xdotool is null)
-            throw new InvalidOperationException("controlling the mouse needs xdotool (X11)");
-        var psi = new System.Diagnostics.ProcessStartInfo(xdotool);
-        foreach (var a in args) psi.ArgumentList.Add(a);
-        try
+        string tool;
+        string[] toolArgs;
+        if (!OnWayland() && FindTool("xdotool") is not null) (tool, toolArgs) = ("xdotool", args);
+        else if (FindTool("ydotool") is not null && YdotoolMouse(args) is { } y)
         {
-            ToolProcess.RunAsync(psi, TimeSpan.FromSeconds(2), CancellationToken.None).GetAwaiter().GetResult();
+            // 0.1.x can't hold a button or turn the wheel: the trackpad needs 1.x (Ubuntu 26.04, Debian 13, Fedora, Arch)
+            if (!YdotoolMouseUsable()) throw new InvalidOperationException("the Trackpad needs ydotool 1.x and its ydotoold service (0.1.x can't drag or scroll)");
+            (tool, toolArgs) = ("ydotool", y);
         }
-        catch (Exception ex)
+        else throw new InvalidOperationException(OnWayland()
+            ? "controlling the mouse on Wayland needs ydotool 1.x and its ydotoold service"
+            : "controlling the mouse needs xdotool (X11) or ydotool");
+        var (run, output) = RunTool(tool, toolArgs, TimeSpan.FromSeconds(2), CancellationToken.None);
+        if (run != ToolRun.Ok)
+            throw new InvalidOperationException($"{tool} failed" + (output.Trim() is { Length: > 0 } o ? ": " + o.Split('\n')[0] : ""));
+    }
+
+    /// <summary>ydotool 1.x, whose click takes button codes (0xC0) and has --next-delay; 0.1.x's click takes 1, 2, 3.
+    /// Only a yes is kept, like <see cref="YdotoolOk"/>.</summary>
+    internal static bool YdotoolMouseOk;
+
+    private static bool YdotoolMouseUsable()
+    {
+        if (YdotoolMouseOk) return true;
+        var (_, help) = RunTool("ydotool", ["click", "--help"], TimeSpan.FromSeconds(3), CancellationToken.None);
+        return YdotoolMouseOk = help.Contains("--next-delay") || help.Contains("0xC0");
+    }
+
+    /// <summary>
+    /// An xdotool mouse action in ydotool 1.0's words (relative moves, a wheel moved by notches, buttons as codes:
+    /// 0xC0 left click, 0xC1 right click, 0x40 / 0x80 left down / up). Wheel: xdotool's buttons 4 and 5 are up and down,
+    /// 6 and 7 left and right; uinput's REL_WHEEL is positive up and REL_HWHEEL positive right. Null for anything else.
+    /// </summary>
+    internal static string[]? YdotoolMouse(string[] xdotool)
+    {
+        switch (xdotool)
         {
-            throw new InvalidOperationException("xdotool failed: " + ex.Message, ex);
+            case ["mousemove_relative", "--", var dx, var dy]: return ["mousemove", "--", dx, dy];
+            case ["click", "1"]: return ["click", "0xC0"];
+            case ["click", "3"]: return ["click", "0xC1"];
+            case ["mousedown", "1"]: return ["click", "0x40"];
+            case ["mouseup", "1"]: return ["click", "0x80"];
+            case ["click", "--repeat", var n, var button] when int.TryParse(n, out var notches) && notches > 0:
+                var up = notches.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                var down = (-notches).ToString(System.Globalization.CultureInfo.InvariantCulture);
+                return button switch
+                {
+                    "4" => ["mousemove", "--wheel", "--", "0", up],
+                    "5" => ["mousemove", "--wheel", "--", "0", down],
+                    "7" => ["mousemove", "--wheel", "--", up, "0"],
+                    "6" => ["mousemove", "--wheel", "--", down, "0"],
+                    _ => null,
+                };
+            default: return null;
         }
     }
 
@@ -498,19 +748,61 @@ public static class KeySender
         if (OperatingSystem.IsMacOS()) { MacMouse.Up(); return; }
         UnixAction("mouseup", "1");
     }
+
+    /// <summary>The screen is captured on Windows only: there is no picture to point at here yet.</summary>
+    public static void MouseMoveTo(int x, int y)
+    {
+        if (TestMouseSink is not null) TestMouseSink(new MouseCall("moveto", x, y, 0));
+    }
     /// <summary>
-    /// A three- or four-finger swipe, or a spread or pinch, from the Trackpad widget. Only macOS has these gestures,
-    /// and what they do follows the Mac's own Trackpad settings (see Unix/MacGestures.cs). The action starts in the
-    /// background: it can take a moment and the phone's next movement should not wait for it.
+    /// A three- or four-finger swipe, or a spread or pinch, from the Trackpad widget. What it does follows the computer's
+    /// own touchpad settings: the Mac's Trackpad settings (see Unix/MacGestures.cs), or on Linux the desktop's touchpad
+    /// gestures, played on a virtual touchpad (see Unix/LinuxGestures.cs). The action starts in the background: it can take
+    /// a moment and the phone's next movement should not wait for it.
     /// </summary>
     public static bool MouseGesture(string type, Action<Exception>? onFailure = null)
     {
         if (TestMouseSink is not null) { TestMouseSink(new MouseCall(type, 0, 0, 0)); return true; }
+        if (OperatingSystem.IsLinux()) return LinuxGestures.Run(type, onFailure);
         if (!OperatingSystem.IsMacOS() || !MacGestures.IsGesture(type)) return false;
         // a gesture that macOS refuses (no Accessibility permission, say) is reported to the caller, which has the logger
         Task.Run(() => { try { MacGestures.Run(type); } catch (Exception ex) { onFailure?.Invoke(ex); } });
         return true;
     }
+
+    /// <summary>
+    /// Whether a gesture does something here, so the phone vibrates for one: on a Mac, and on Linux when /dev/uinput could
+    /// really be opened.
+    /// </summary>
+    public static bool GesturesWork => OperatingSystem.IsMacOS() || LinuxGestures.Available;
+
+    /// <summary>
+    /// Whether two-finger scrolling goes through a touchpad (Linux, with /dev/uinput), so the phone stops coasting by itself
+    /// and sends the fingers' own direction: the desktop's natural-scrolling setting and its coasting apply (#2313).
+    /// </summary>
+    public static bool TouchpadScrollWorks => OperatingSystem.IsLinux() && LinuxGestures.Available;
+
+    /// <summary>A two-finger scroll as touchpad scrolling; false: the caller sends wheel steps instead.</summary>
+    public static bool TouchpadScroll(int dx, int dy)
+    {
+        if (TestMouseSink is not null) { TestMouseSink(new MouseCall("fingerScroll", dx, dy, 0)); return true; }
+        return OperatingSystem.IsLinux() && LinuxGestures.Scroll(dx, dy);
+    }
+
+    /// <summary>
+    /// The Trackpad is in use: Linux makes its virtual touchpad ahead of a gesture and keeps it. <paramref name="byRequest"/>:
+    /// the input came by HTTP request (USB), not over the Trackpad's socket.
+    /// </summary>
+    public static void TrackpadUsed(bool byRequest)
+    {
+        if (TestMouseSink is null) LinuxGestures.Touch(byRequest);
+    }
+
+    /// <summary>The last Trackpad socket closed: Linux removes its virtual touchpad.</summary>
+    public static void TrackpadClosed() => LinuxGestures.SessionClosed();
+
+    /// <summary>The agent stops: Linux removes its virtual touchpad, lifting the fingers of a gesture under way.</summary>
+    public static void TrackpadStopping() => LinuxGestures.Stop();
 
 #endif
 }

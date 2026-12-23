@@ -2,6 +2,12 @@
 // (DOM, keys, clicks) plus the demo's PhoneBoxDemo helper, never the panel's internals.
 const { test, expect } = require('@playwright/test');
 const { staleState } = require('./state-ordering');
+const { startCoverage, stopCoverage, flush } = require('./coverage');
+
+// JS coverage of what these tests run (see coverage.js); the total is written by tests/coverage.ps1.
+test.beforeEach(({ page }) => startCoverage(page));
+test.afterEach(({ page }) => stopCoverage(page));
+test.afterAll(() => flush());
 
 test('a late poll preserves the newer state and metric history', async ({ page }) => {
   const actual = await staleState(page, { edges: true });
@@ -50,6 +56,11 @@ test('no widget fails to build on any page', async ({ page }) => {
 test('every widget in the catalogue builds and runs without errors', async ({ page }) => {
   test.setTimeout(90_000); // Each catalog page runs its render and polling lifecycle; the catalog now exceeds 100 types.
   const errors = watchErrors(page);
+  // Widgets that read a public service straight from the phone (crypto prices, exchange rates, Hacker News) must not
+  // make this test depend on the internet: a CORS refusal from CI once failed it. They get an error answer that allows
+  // the panel, so they show their own "unavailable" state, which is what this test checks they survive.
+  await page.route((url) => !['127.0.0.1', 'localhost'].includes(url.hostname), (route) => route.fulfill({
+    status: 503, headers: { 'Access-Control-Allow-Origin': '*' }, body: '' }));
   await page.route('**/agent/api/steam/avatar?id=*', (route) => route.fulfill({
     status: 200,
     contentType: 'image/svg+xml',
@@ -76,19 +87,28 @@ test('every widget in the catalogue builds and runs without errors', async ({ pa
   expect(errors).toEqual([]);
 });
 
-test('a chart whose metrics are all unknown falls back to cpu instead of failing', async ({ page }) => {
+test('charts explain unknown metrics and keep any known series', async ({ page }) => {
   const errors = watchErrors(page);
   await page.goto('/panel/');
   await page.evaluate(() => {
     const cfg = JSON.parse(localStorage.getItem('pb-demo-config') || 'null') || {};
     const pages = [{ id: 'p1', title: 'One', icon: '📊', enabled: true,
-      widgets: [{ id: 'c1', type: 'chart', x: 0, y: 0, w: 4, h: 3, options: { metrics: ['nosuchmetric'] } }] }];
+      widgets: [
+        { id: 'c1', type: 'chart', x: 0, y: 0, w: 4, h: 3, options: { metrics: ['nosuchmetric'] } },
+        { id: 'c2', type: 'chart', x: 4, y: 0, w: 4, h: 3, options: { metrics: ['gpupower', 'futuremetric'] } },
+        { id: 'c3', type: 'chart', x: 8, y: 0, w: 4, h: 3, options: { metrics: ['cpupower'] } },
+      ] }];
     localStorage.setItem('pb-demo-config', JSON.stringify({ ...cfg, pages, shortcuts: cfg.shortcuts || [] }));
   });
   await page.reload();
   const card = page.locator('.w-chart');
-  await expect(card.locator('canvas')).toBeVisible();
-  await expect(card.locator('.s-label')).toHaveText('Processor');
+  await expect(card.first().locator('canvas')).toBeVisible();
+  await expect(card.first().locator('.s-label')).toHaveText('Processor');
+  await expect(card.first().locator('.chart-missing')).toHaveText('Unknown metrics: nosuchmetric. Check for an app update.');
+  await expect(card.nth(1).locator('canvas')).toBeVisible();
+  await expect(card.nth(1).locator('.s-label')).toHaveText('GPU power');
+  await expect(card.nth(1).locator('.chart-missing')).toHaveText('Unknown metrics: futuremetric. Check for an app update.');
+  await expect(card.nth(2).locator('.chart-missing')).toHaveCount(0);
   expect(await page.locator('.w > .empty').count()).toBe(0);
   expect(errors).toEqual([]);
 });
@@ -241,6 +261,70 @@ test('a webhook switches pages after a countdown', async ({ page }) => {
   await expect(page.locator('#navCard')).not.toHaveClass(/on/);
 });
 
+test('next and prev from the computer step one page at a time, without a countdown (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'mid', title: 'Mid', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Mid' } }] },
+      { id: 'end', title: 'End', widgets: [{ id: 'n3', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'End' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const dot = () => activeDot(page);
+  // next: immediate, and no countdown card
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot, { timeout: 8000 }).toBe(1);
+  await expect(page.locator('#navCard')).not.toHaveClass(/on/);
+  // next keeps stepping until the last page, where it stays
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot).toBe(2);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'next' }));
+  await expect.poll(dot).toBe(2);
+  // prev goes back, and stays at the first page
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(1);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(0);
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { step: 'prev' }));
+  await expect.poll(dot).toBe(0);
+});
+
+test('two next requests in a row each step one page (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'mid', title: 'Mid', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Mid' } }] },
+      { id: 'end', title: 'End', widgets: [{ id: 'n3', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'End' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  // back-to-back, with no wait between: the second request must start from the page the first one landed on
+  await page.evaluate(() => {
+    window.PhoneBoxDemo.emit('goto', { step: 'next' });
+    window.PhoneBoxDemo.emit('goto', { step: 'next' });
+  });
+  await expect.poll(() => activeDot(page), { timeout: 8000 }).toBe(2);
+});
+
+test('a page id called "next" keeps going through the rule queue (#616)', async ({ page }) => {
+  await page.addInitScript((config) => localStorage.setItem('pb-demo-config', config), JSON.stringify({
+    night: { enabled: false }, rules: [], shortcuts: [], display: { idleReturnSec: 0 },
+    pages: [
+      { id: 'home', title: 'Home', widgets: [{ id: 'n1', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Home' } }] },
+      { id: 'next', title: 'Next', widgets: [{ id: 'n2', type: 'note', x: 0, y: 0, w: 12, h: 6, options: { text: 'Next' } }] },
+    ],
+  }));
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  // "next" here is a page id, not a step: a rule switches to it through the queue like any other page
+  await page.evaluate(() => window.PhoneBoxDemo.emit('goto', { page: 'next', rule: 'r1', name: 'The next page', hold: false }));
+  await expect.poll(() => activeDot(page), { timeout: 8000 }).toBe(1);
+});
+
 test('Stay cancels a rule page switch', async ({ page }) => {
   await page.goto('/panel/');
   await expect(page.locator('.w').first()).toBeVisible();
@@ -291,11 +375,69 @@ test('rules firing one after another do not bounce the screen', async ({ page })
 test('a Claude Code permission prompt can be answered', async ({ page }) => {
   await page.goto('/panel/');
   await expect(page.locator('.w').first()).toBeVisible();
-  await page.evaluate(() => window.PhoneBoxDemo.ask());
+  // a fixed low-risk sample: ask() without arguments picks one of the demo's
+  // samples at random, and two of them are high-risk, which would want a
+  // second tap and fail this single-tap test
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Run a command', detail: 'git push origin main --force-with-lease',
+    description: 'Push the rebased branch', project: 'api-gateway', cwd: '/Users/me/work/api-gateway' }));
   const prompt = page.locator('#approval');
   await expect(prompt).toBeVisible();
   await prompt.getByRole('button', { name: 'Allow' }).click();
   await expect(prompt).toBeHidden();
+});
+
+test('a high-risk prompt needs a second tap on Allow, and Always asks twice too', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const prompt = page.locator('#approval');
+  // Allow: the first tap only arms the button it landed on (the second tap
+  // must come after a pause: two taps under 400 ms are ignored as a double-click)
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Write a file', detail: 'src/config/quota.json\n\n{ "weeklyCap": 10_000 }',
+    description: 'Rewrite the quota config', project: 'docs-site', highRisk: true }));
+  await expect(prompt).toBeVisible();
+  const allow = prompt.locator('#apAllow');
+  await allow.click();
+  await expect(prompt).toBeVisible(); // the card stays: the tap only armed the gate
+  await expect(allow).toContainText('Tap again to confirm');
+  await page.waitForTimeout(500);
+  await allow.click();
+  await expect(prompt).toBeHidden(); // the second tap answers
+  // Always: the same gate, on the button the user tapped
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Write a file', detail: 'src/config/quota.json\n\n{ "weeklyCap": 10_000 }',
+    description: 'Rewrite the quota config', project: 'docs-site', highRisk: true, always: true }));
+  await expect(prompt).toBeVisible();
+  const always = prompt.locator('#apAlways');
+  // Always allow arms after the demo's configured 10 s countdown
+  await expect(always).toHaveText('Always allow', { timeout: 15_000 });
+  await always.click();
+  await expect(prompt).toBeVisible();
+  await expect(always).toContainText('Tap again to confirm');
+  await page.waitForTimeout(500);
+  await always.click();
+  await expect(prompt).toBeHidden();
+});
+
+test('turning off confirmHighRiskSecondTap allows high-risk Allow on the first tap', async ({ page }) => {
+  await page.goto('/panel/');
+  // the setting rides on display; off removes only the second tap (#1379). It goes into the demo's saved config and
+  // the page loads again, so a config read that finishes late cannot bring the default back.
+  await page.evaluate(() => {
+    const cfg = JSON.parse(localStorage.getItem('pb-demo-config') || '{}');
+    localStorage.setItem('pb-demo-config', JSON.stringify({ ...cfg, display: { ...(cfg.display || {}), confirmHighRiskSecondTap: false } }));
+  });
+  await page.reload();
+  await expect(page.locator('.w').first()).toBeVisible();
+  const prompt = page.locator('#approval');
+  await page.evaluate(() => window.PhoneBoxDemo.ask({
+    tool: 'Write a file', detail: 'src/config/quota.json\n\n{ "weeklyCap": 10_000 }',
+    description: 'Rewrite the quota config', project: 'docs-site', highRisk: true }));
+  await expect(prompt).toBeVisible();
+  await expect(page.locator('#apRisk')).toBeVisible(); // banner stays
+  await prompt.locator('#apAllow').click();
+  await expect(prompt).toBeHidden(); // first tap answers
 });
 
 test('a Codex permission prompt shows the Codex mark, project and working directory', async ({ page }) => {
@@ -323,7 +465,7 @@ test('the page dots and the Allow / Deny buttons can sit at the top (#181)', asy
   await expect(page.locator('body')).toHaveClass(/controls-top/);
   const dots = await page.locator('#dots').boundingBox();
   expect(dots.y).toBeLessThan(40);
-  await page.evaluate(() => window.PhoneBoxDemo.ask());
+  await page.evaluate(() => window.PhoneBoxDemo.ask({ tool: 'Edit a file', project: 'demo', detail: 'README.md' }));
   const prompt = page.locator('#approval');
   await expect(prompt).toBeVisible();
   const allow = await prompt.getByRole('button', { name: 'Allow' }).boundingBox();
@@ -357,6 +499,42 @@ test('a GPU without sensors (Apple) shows its memory, not 0 degrees', async ({ p
     return { gpu: METRICS.gpu.sub(apple), temp: METRICS.gputemp.sub(apple), ram: METRICS.ram.sub(apple), nvidia: METRICS.gpu.sub(nvidia), nvidiaTemp: METRICS.gputemp.sub(nvidia) };
   });
   expect(labels).toEqual({ gpu: '2 / 16 GB memory', temp: 'No GPU data', ram: '9.5 / 16 GB', nvidia: '61°C · 120 W', nvidiaTemp: 'Fan 30% · 1800 MHz' });
+});
+
+test('the CPU tile shows the package power next to the temperature, like the GPU tile (#442)', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const labels = await page.evaluate(async () => {
+    const { METRICS, shortCpu } = await import('/panel/main.js');
+    const cpuName = 'AMD Ryzen 5 5500U with Radeon Graphics';
+    const pc = (cpuTemp, cpuPower, os = 'windows') => ({ os, pc: { cpuName, cpuTemp, cpuPower } });
+    return { both: METRICS.cpu.sub(pc(61.6, 14.6)), temp: METRICS.cpu.sub(pc(61.6, null)), power: METRICS.cpu.sub(pc(null, 14.6)),
+      none: METRICS.cpu.sub(pc(null, null)) === shortCpu(cpuName), value: METRICS.cpupower.val(pc(61.6, 14.6)),
+      sub: METRICS.cpupower.sub(pc(61.6, 14.6)), windows: METRICS.cpupower.sub(pc(61.6, null)),
+      linux: METRICS.cpupower.sub(pc(61.6, null, 'linux')), mac: METRICS.cpupower.sub(pc(61.6, null, 'macos')) };
+  });
+  // Windows gets its power from LibreHardwareMonitor, so the empty tile says what to install; elsewhere it can't help
+  expect(labels).toEqual({ both: '62°C · 15 W', temp: '62°C', power: '15 W', none: true, value: 14.6,
+    sub: 'Ryzen 5 5500U with', windows: 'needs LibreHardwareMonitor', linux: 'No power data', mac: 'No power data' });
+});
+
+test('a metric tile and a gauge can show the CPU power', async ({ page }) => {
+  const errors = watchErrors(page);
+  await page.goto('/panel/');
+  await page.evaluate(() => {
+    const cfg = JSON.parse(localStorage.getItem('pb-demo-config') || 'null');
+    const pages = [{ id: 'power', title: 'Power', icon: '⚡', enabled: true, widgets: [
+      { id: 't', type: 'stat', x: 0, y: 0, w: 3, h: 2, options: { metric: 'cpupower' } },
+      { id: 'g', type: 'gauge', x: 3, y: 0, w: 2, h: 3, options: { metric: 'cpupower' } }] }];
+    localStorage.setItem('pb-demo-config', JSON.stringify({ ...(cfg || {}), pages, shortcuts: cfg?.shortcuts || [] }));
+  });
+  await page.reload();
+  const tile = page.locator('.w-stat');
+  await expect(tile.locator('.t-label')).toHaveText('CPU POWER');
+  await expect(tile.locator('.t-val small')).toHaveText('W');
+  await expect(tile.locator('.t-val b')).toHaveText(/^\d+$/);
+  await expect(page.locator('.w-gauge .g-label')).toHaveText('CPU POWER');
+  expect(errors).toEqual([]);
 });
 
 test('an AMD or Intel GPU without vendor tools shows its temperature, power share and shared memory', async ({ page }) => {
@@ -479,6 +657,28 @@ test('the live preview in the layout editor runs the real panel', async ({ page 
   await expect.poll(() => preview.locator('#dots i').evaluateAll((d) => d.findIndex((x) => x.classList.contains('on')))).toBe(2);
 });
 
+test('the live preview does not enter unreachable night mode', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-01-01T12:00:00Z') });
+  await page.goto('/panel/');
+  await page.evaluate(() => {
+    const iframe = document.createElement('iframe');
+    iframe.id = 'night-preview';
+    iframe.src = '/panel/?preview=1';
+    document.body.appendChild(iframe);
+  });
+  const preview = page.frameLocator('#night-preview');
+  await expect(preview.locator('.w').first()).toBeVisible();
+  await preview.locator('body').evaluate(async () => {
+    const panel = await import('/panel/main.js');
+    panel.cfg.night.enabled = false;
+    panel.cfg.display.nightWhenUnreachable = true;
+    panel.cfg.display.unreachableNightDelayMin = 1;
+    panel.setOnline(false);
+  });
+  await page.clock.runFor(61_000);
+  await expect(preview.locator('body')).not.toHaveClass(/(^|\s)night($|\s)/);
+});
+
 test('rule options and page switching settings are there', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 860 });
   await page.goto('/settings/#rules');
@@ -532,7 +732,7 @@ test('clicking a RAM widget navigates to the Processes page sorted by RAM', asyn
   await expect.poll(() => page.locator('#dots i').count()).toBeGreaterThan(10);
   const ramLabel = page.locator('.w .t-label', { hasText: /^RAM/ }).first();
   await expect(ramLabel).toBeVisible();
-  await expect(ramLabel).toContainText('%');
+  await expect(ramLabel).toHaveText('RAM');
   await ramLabel.locator('..').click();
   const procHead = page.locator('.w .p-head');
   await expect(procHead).toBeVisible();
@@ -560,11 +760,18 @@ test('the pairing page hands a checked link to the app and clears it from the ad
   await expect(page.locator('#check')).toHaveText('ABAB ABAB');
   const href = await page.locator('#open').getAttribute('href');
   expect(href).toBe(`intent://pair?v=1&pc=Desk%20PC&fp=${fp}&port=8766&h=192.168.1.10%2C100.64.0.7&c=${'A'.repeat(22)}`
-    + '#Intent;scheme=phonebox;package=net.oxog.phonebox.deskpanel;S.browser_fallback_url=https%3A%2F%2Fgithub.com%2Fersinkoc%2Fphonebox%2Freleases%2Flatest;end');
+    + '#Intent;scheme=phonebox;package=net.oxog.phonebox.deskpanel;S.browser_fallback_url=https%3A%2F%2Fersinkoc.github.io%2Fphonebox%2Fpair%2F%3Fcannot-open%3D1;end');
   // the button stays pinned to the app's package; the plain link is a separate choice for browsers that open a store (#175)
   await expect(page.locator('#plainWrap')).toBeVisible();
   expect(await page.locator('#plain').getAttribute('href')).toBe(`phonebox://pair?v=1&pc=Desk%20PC&fp=${fp}&port=8766&h=192.168.1.10%2C100.64.0.7&c=${'A'.repeat(22)}`);
   expect(new URL(page.url()).hash).toBe('');
+  // Follow the intent's fallback in the tab that already shows the pairing card.
+  const fallback = new URL(decodeURIComponent(href.match(/S\.browser_fallback_url=([^;]+)/)[1]));
+  await page.goto(`/pair/${fallback.search}${fallback.hash}`);
+  await expect(page.locator('#cannotOpen')).toBeVisible();
+  await expect(page.locator('#bad')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
+  expect(page.url()).toBe(new URL('/pair/', baseURL).href);
   await page.goto('about:blank'); // a hash-only change would not run the page again
   await page.goto(`/pair/#v=1&pc=x&fp=${fp}&port=8766&h=8.8.8.8&c=${'A'.repeat(22)}`); // not a local address
   await expect(page.locator('#bad')).toBeVisible();
@@ -582,6 +789,16 @@ test('the pairing page hands a checked link to the app and clears it from the ad
   await page.goto('/pair/#v=1&fp=nope');
   await expect(page.locator('#bad')).toBeVisible();
   await expect(page.locator('#ok')).toBeHidden();
+  // A fresh tab following the fallback also gets guidance for an app that is missing or already installed.
+  await page.goto('about:blank');
+  await page.goto(`/pair/${fallback.search}${fallback.hash}`);
+  await expect(page.locator('#cannotOpen')).toBeVisible();
+  await expect(page.getByRole('heading', { name: "The PhoneBox app didn't open" })).toBeVisible();
+  await expect(page.locator('#cannotOpen')).toContainText("If PhoneBox isn't installed yet");
+  await expect(page.getByRole('link', { name: 'Download the app' })).toBeVisible();
+  await expect(page.locator('#bad')).toBeHidden();
+  await expect(page.locator('#ok')).toBeHidden();
+  expect(page.url()).toBe(new URL('/pair/', baseURL).href);
   await ctx.close();
 });
 
@@ -596,4 +813,26 @@ test('interface chrome uses inline SVG icons instead of emoji', async ({ page })
   await page.evaluate(() => window.PhoneBoxDemo.emit('notify', { title: 'Build', text: 'done' }));
   await expect(page.locator('#toast svg.ico')).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test('a gauge keeps its ring while the value does not change, and redraws it when it does', async ({ page }) => {
+  await page.goto('/panel/');
+  await expect(page.locator('.w').first()).toBeVisible();
+  const r = await page.evaluate(async () => {
+    const { D } = await import('/panel/main.js');
+    const { W } = await import('/panel/registry.js');
+    const box = document.createElement('section');
+    document.body.append(box);
+    const widget = W.gauge.create(box, { o: { metric: 'ram' }, page: { id: 'fixture' }, w: { id: 'gauge' } });
+    const state = (used) => ({ ...D.state, pc: { ...D.state?.pc, ramUsedGb: used, ramTotalGb: 32 } });
+    D.state = state(16); widget.update();
+    const first = box.querySelector('.g-dial svg');
+    D.state = state(16); widget.update();
+    const same = box.querySelector('.g-dial svg') === first;
+    D.state = state(24); widget.update();
+    const ring = box.querySelector('.g-dial svg');
+    return { same, redrawn: ring !== first, rings: box.querySelectorAll('.g-dial svg').length,
+      offset: ring.querySelector('.fg').getAttribute('stroke-dashoffset') };
+  });
+  expect(r).toEqual({ same: true, redrawn: true, rings: 1, offset: '66.0' });
 });

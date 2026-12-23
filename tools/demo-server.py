@@ -61,15 +61,17 @@ def webhook(method, path, body):
 
 
 TYPES = {'.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml',
-         '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2'}
+         '.png': 'image/png', '.ico': 'image/x-icon', '.woff2': 'font/woff2', '.ttf': 'font/ttf'}
 
 
 def static(path):
     """Maps a URL path to (content type, bytes) like tools/pages/build.py lays out the site, or None."""
     if path in ('/', '/index.html'): return 'text/html', site.landing_html().encode()
     if path == '/demo.js': return 'text/javascript', (PAGES / 'demo.js').read_bytes()
-    if path in ('/widgets.json', '/templates.json'): return 'application/json', (site.AGENT / path[1:]).read_bytes()
+    if path == '/widgets.json': return 'application/json', site.widget_catalog.widgets_json().encode()
+    if path == '/templates.json': return 'application/json', (site.AGENT / 'templates.json').read_bytes()
     if path == '/favicon.ico': return 'image/x-icon', (site.AGENT / 'phonebox.ico').read_bytes()
+    if path == '/favicon-32.png': return 'image/png', (site.AGENT / 'favicon-32.png').read_bytes()
     if path in ('/panel/', '/panel/index.html'): return 'text/html', site.panel_html(relay=True).encode()
     if path in ('/settings/', '/settings/index.html'): return 'text/html', site.settings_html(relay=True).encode()
     if path.startswith('/panel/'):
@@ -113,6 +115,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_any(self):
         u = urlparse(self.path)
         path = u.path
+        # A body this server does not read stays on the connection and would be taken for the next request: refuse it
+        # and close the connection (chunked bodies are not decoded; send the body with a Content-Length).
+        if self.headers.get('Transfer-Encoding') is not None:
+            return self.send(411, 'application/json', b'{"error":"send the body with a Content-Length"}', {'Connection': 'close'})
         body = self.rfile.read(int(self.headers.get('Content-Length') or 0)) or None
         if path == '/demo/events': return self.events()
         if path in ('/panel', '/settings'): return self.send(301, 'text/plain', b'', {'Location': path + '/'})

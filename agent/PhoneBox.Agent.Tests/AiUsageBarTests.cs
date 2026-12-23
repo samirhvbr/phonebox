@@ -177,8 +177,9 @@ public sealed class AiUsageBarTests
             Assert.Equal(1, reads);
             Assert.Equal("claude@me", Assert.Single(monitor.Snapshot()).Id);
             using var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(folder, "push.json"));
-            // A quota-only rule reads this monitor and emits a notification; other monitors are unused.
-            using var engine = new RuleEngine(store, push, sessions: null!, media: null!, system: null!,
+            // A quota-only rule reads this monitor and emits a notification; every pass also looks at the sessions, and the
+            // other monitors are unused.
+            using var engine = new RuleEngine(store, push, new SessionMonitor(NullLogger<SessionMonitor>.Instance), media: null!, system: null!,
                 privacy: null!, calendar: null!, obs: null!, quotas: monitor, github: null!, batteries: null!,
                 ping: null!, audio: null!, log: NullLogger<RuleEngine>.Instance);
             engine.Evaluate();
@@ -237,7 +238,7 @@ public sealed class AiUsageBarTests
                 """);
             var store = new ConfigStore(path);
             using var monitor = new QuotaMonitor(store, NullLogger<QuotaMonitor>.Instance);
-            Assert.True(store.Get().ShowCodexQuota());
+            Assert.True(store.Get().ShowsQuota("codex"));
             Assert.False(monitor.IsCodexLiveEnabled());
             var lookups = 0;
             var outcome = await monitor.RefreshCodexOnceAsync(() => { lookups++; return "fixture"; },
@@ -270,6 +271,93 @@ public sealed class AiUsageBarTests
             config.Rules[0].Enabled = true;
             config.Rules[0].When = "cpu-above";
             Assert.False(monitor.IsAiUsageBarEnabled());
+            foreach (var trigger in new[] { "quota-below", "quota-error" })
+            {
+                config.Rules[0].When = trigger;
+                Assert.True(monitor.IsAiUsageBarEnabled());
+            }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AWidgetSetToAProviderIsAnsweredByItsNamedAccountsAndNothingShowsBeforeTheFirstRead()
+    {
+        var folder = Directory.CreateTempSubdirectory("phonebox-aiusage-accounts-").FullName;
+        try
+        {
+            var executable = Path.Combine(folder, "fixture");
+            File.WriteAllText(executable, "fixture");
+            var path = Path.Combine(folder, "config.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                codexBar = new { aiUsageBar = true, aiUsageBarPath = executable },
+                pages = new[] { new { id = "ai", widgets = new[] {
+                    new { type = "quotas", options = new { providers = new[] { "claude", "minimax" } } } } } },
+            }));
+            using var monitor = new QuotaMonitor(new ConfigStore(path), NullLogger<QuotaMonitor>.Instance);
+            monitor.SetStateForTest(claude: new("claude", "Claude", "", [new("Weekly", 99, null, null, "critical")], null, Now, null));
+            Assert.Empty(monitor.Snapshot()); // no card says "Configure" while the CLI has not answered yet
+            await monitor.RefreshAiUsageBarAsync(CancellationToken.None, (_, _) => Task.FromResult<IReadOnlyList<QuotaProvider>>([
+                new("claude@me", "Claude · me", "Max", [new("Weekly", 18, null, null, "normal")], null, Now, null),
+                new("claude@b3", "Claude · b3", "Max", [new("Weekly", 72, null, null, "normal")], null, Now, null),
+            ]));
+            var cards = monitor.Snapshot();
+            Assert.Equal(["claude@me", "claude@b3", "minimax"], cards.Select(p => p.Id));
+            Assert.Equal("Configure MiniMax in ai-usagebar", cards[2].Error);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public async Task AFailedFirstReadSaysSoOnTheCardsOfTheSharedListToo()
+    {
+        var folder = Directory.CreateTempSubdirectory("phonebox-aiusage-shared-").FullName;
+        try
+        {
+            var path = Path.Combine(folder, "config.json");
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                codexBar = new { aiUsageBar = true, aiUsageBarPath = Path.Combine(folder, "missing"), providers = new[] { "claude", "codex" } },
+                pages = new[] { new { id = "ai", widgets = new[] { new { type = "quotas" } } } },
+            }));
+            using var monitor = new QuotaMonitor(new ConfigStore(path), NullLogger<QuotaMonitor>.Instance);
+            for (var failure = 0; failure < 2; failure++)
+            {
+                await monitor.RefreshAiUsageBarAsync(CancellationToken.None);
+                var cards = monitor.Snapshot();
+                Assert.Equal(["ai-usagebar", "claude", "codex"], cards.Select(p => p.Id));
+                Assert.StartsWith("ai-usagebar is unavailable; check", cards[0].Error);
+                Assert.All(cards.Skip(1), p => Assert.Equal("ai-usagebar is unavailable", p.Error));
+            }
+            // a report that answers takes their place, without a card for what the shared list has and the report doesn't
+            var executable = Path.Combine(folder, "missing");
+            File.WriteAllText(executable, "fixture");
+            await monitor.RefreshAiUsageBarAsync(CancellationToken.None, (_, _) => Task.FromResult<IReadOnlyList<QuotaProvider>>([
+                new("claude@me", "Claude · me", "Max", [new("Weekly", 18, null, null, "normal")], null, Now, null),
+            ]));
+            Assert.Equal("claude@me", Assert.Single(monitor.Snapshot()).Id);
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    [Fact]
+    public void TheSharedListKeepsNamedAccountsOnlyWhileAiUsageBarIsTheSource()
+    {
+        var folder = Directory.CreateTempSubdirectory("phonebox-aiusage-list-").FullName;
+        try
+        {
+            string[] Saved(bool on)
+            {
+                var path = Path.Combine(folder, $"config-{on}.json");
+                File.WriteAllText(path, JsonSerializer.Serialize(new
+                {
+                    codexBar = new { aiUsageBar = on, providers = new[] { "claude@me", "minimax", "supergrok", "codex", "codex", "<b>", "" } },
+                }));
+                return new ConfigStore(path).Get().CodexBar.Providers;
+            }
+            Assert.Equal(["minimax", "codex", "claude@me", "supergrok"], Saved(on: true));
+            Assert.Equal(["minimax", "codex"], Saved(on: false));
         }
         finally { Directory.Delete(folder, recursive: true); }
     }

@@ -1,10 +1,53 @@
 using System.Net.NetworkInformation;
+using System.Runtime.InteropServices;
 using PhoneBox.Agent;
 using Xunit;
 
 /// <summary>#190 / #169: the network meters count the adapters the user picked, or else the automatic choice.</summary>
 public class NetworkAdapterTests
 {
+    [Fact]
+    public void WindowsTableReadsFreshCountersForUpAdaptersAndExcludesFilterRows()
+    {
+        const int size = 8 + 4 * 1352; // MIB_IF_TABLE2 with four 64-bit Windows rows
+        var table = Marshal.AllocHGlobal(size);
+        try
+        {
+            Marshal.Copy(new byte[size], 0, table, size);
+            Marshal.WriteInt32(table, 4);
+            var nic = PopulateRow(0, "Ethernet", NetworkInterfaceType.Ethernet, OperationalStatus.Up, 5, 5_000_000_000, 6_000_000_000);
+            PopulateRow(1, "Ethernet filter", NetworkInterfaceType.Ethernet, OperationalStatus.Up, 2, 5_000_000_000, 6_000_000_000);
+            PopulateRow(2, "Wi-Fi", NetworkInterfaceType.Wireless80211, OperationalStatus.Down, 1, 200, 300);
+            var vpn = PopulateRow(3, "WireGuard", NetworkInterfaceType.Tunnel, OperationalStatus.Up, 0, 400, 500);
+
+            var automatic = Assert.Single(SystemMonitor.ReadWindowsNetBytes(table, []));
+            Assert.Equal(nic, Guid.Parse(automatic.Key));
+            Assert.Equal((5_000_000_000L, 6_000_000_000L), automatic.Value);
+
+            var chosen = Assert.Single(SystemMonitor.ReadWindowsNetBytes(table, ["wireguard", "Ethernet filter", "Wi-Fi"]));
+            Assert.Equal(vpn, Guid.Parse(chosen.Key));
+            Assert.Equal((400L, 500L), chosen.Value);
+
+            Marshal.WriteInt64(table + 8, 1208, 5_000_001_024);
+            Assert.Equal((5_000_001_024L, 6_000_000_000L), Assert.Single(SystemMonitor.ReadWindowsNetBytes(table, [])).Value);
+        }
+        finally { Marshal.FreeHGlobal(table); }
+
+        Guid PopulateRow(int index, string alias, NetworkInterfaceType type, OperationalStatus status, byte flags, long rx, long tx)
+        {
+            var row = table + 8 + index * 1352;
+            var id = Guid.NewGuid();
+            Marshal.StructureToPtr(id, row + 12, false);
+            Marshal.Copy(alias.ToCharArray(), 0, row + 28, alias.Length);
+            Marshal.WriteInt32(row, 1128, (int)type);
+            Marshal.WriteByte(row, 1152, flags);
+            Marshal.WriteInt32(row, 1156, (int)status);
+            Marshal.WriteInt64(row, 1208, rx);
+            Marshal.WriteInt64(row, 1280, tx);
+            return id;
+        }
+    }
+
     [Fact]
     public void AutomaticCountsEthernetAndWifiButNotVirtualOrVpn()
     {
@@ -23,6 +66,51 @@ public class NetworkAdapterTests
         Assert.False(SystemMonitor.Counted("Wi-Fi", "Intel(R) Wi-Fi 6 AX201 160MHz", NetworkInterfaceType.Wireless80211, chosen));
         // a pick may be anything the user wants counted, a VPN tunnel too
         Assert.True(SystemMonitor.Counted("WireGuard", "WireGuard Tunnel", NetworkInterfaceType.Unknown, ["WireGuard"]));
+    }
+
+    // #968: the rows .NET 9+ lists on Windows next to the adapter itself
+    private static readonly SystemMonitor.IfFlags Nic = new(Hardware: true, Filter: false, Connector: true);
+    private static readonly SystemMonitor.IfFlags FilterRow = new(Hardware: false, Filter: true, Connector: false);
+    private static readonly SystemMonitor.IfFlags WanMiniport = new(Hardware: false, Filter: false, Connector: false);
+
+    [Fact]
+    public void FilterModulesAndWanMiniportsAreNotCountedNextToTheirAdapter()
+    {
+        Assert.True(SystemMonitor.Counted("Ethernet", "Realtek PCIe GbE Family Controller", NetworkInterfaceType.Ethernet, [], Nic));
+        foreach (var layer in new[] { "WFP Native MAC Layer LightWeight Filter", "QoS Packet Scheduler", "WFP 802.3 MAC Layer LightWeight Filter", "Npcap Packet Driver (NPCAP)" })
+            Assert.False(SystemMonitor.Counted($"Ethernet-{layer}-0000", $"Realtek PCIe GbE Family Controller-{layer}-0000", NetworkInterfaceType.Ethernet, [], FilterRow));
+        Assert.False(SystemMonitor.Counted("Local Area Connection* 6", "WAN Miniport (IP)", NetworkInterfaceType.Ethernet, [], WanMiniport));
+        // a filter row picked by name still counts nothing; a WAN Miniport picked by name is the user's choice
+        Assert.False(SystemMonitor.Counted("Ethernet-QoS Packet Scheduler-0000", "x", NetworkInterfaceType.Ethernet, ["Ethernet-QoS Packet Scheduler-0000"], FilterRow));
+        Assert.True(SystemMonitor.Counted("Local Area Connection* 6", "WAN Miniport (IP)", NetworkInterfaceType.Ethernet, ["Local Area Connection* 6"], WanMiniport));
+        // a Wi-Fi adapter whose radio is off still has hardware; no flags (Linux, macOS) keeps the old rules
+        Assert.True(SystemMonitor.Counted("Wi-Fi", "Intel(R) Wi-Fi 6 AX201 160MHz", NetworkInterfaceType.Wireless80211, [], new(Hardware: true, Filter: false, Connector: false)));
+        Assert.True(SystemMonitor.Counted("eth0", "eth0", NetworkInterfaceType.Ethernet, [], null));
+    }
+
+    [Fact]
+    public void OneAdapterWithItsFilterRowsIsCountedOnce()
+    {
+        // the reporter's case: the adapter and its filter layers all carry the same counters
+        var rows = new (string Id, SystemMonitor.IfFlags Flags)[] { ("nic", Nic), ("wfp", FilterRow), ("qos", FilterRow), ("wfp8023", FilterRow) };
+        Dictionary<string, (long Rx, long Tx)> Read(long rx) => rows
+            .Where(r => SystemMonitor.Counted(r.Id, r.Id, NetworkInterfaceType.Ethernet, [], r.Flags))
+            .ToDictionary(r => r.Id, _ => (rx, 0L));
+        var (down, _) = SystemMonitor.NetworkRates(Read(1_000_000), Read(25_418_549), 1);
+        Assert.Equal(24_418_549, down);
+    }
+
+    [Fact]
+    public void WindowsAnswersForItsOwnInterfacesAndNotForOthers()
+    {
+        Assert.Equal(1352, SystemMonitor.IfRow2Size);
+        Assert.Equal(1152, SystemMonitor.IfRow2FlagsOffset);
+        Assert.Null(SystemMonitor.FlagsOf("not a guid"));
+        if (!OperatingSystem.IsWindows()) { Assert.Null(SystemMonitor.FlagsOf(Guid.NewGuid().ToString("B"))); return; }
+        Assert.Null(SystemMonitor.FlagsOf(Guid.NewGuid().ToString("B")));   // no such interface
+        // the loopback is never hardware and never a filter
+        var lo = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback);
+        if (lo is not null && SystemMonitor.FlagsOf(lo.Id) is { } f) Assert.False(f.Hardware || f.Filter);
     }
 
     [Fact]

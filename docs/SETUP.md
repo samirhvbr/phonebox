@@ -8,7 +8,7 @@
 
 ### 1. Install PhoneBox on the computer
 
-**Windows 10/11**: open PowerShell (a normal window, not *Run as administrator*) and paste:
+**Windows 10/11 x64 or Windows 11 ARM64**: open PowerShell (a normal window, not *Run as administrator*) and paste:
 
 ```powershell
 irm https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.ps1 | iex
@@ -22,13 +22,15 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
 
 Setup installs the [latest release](https://github.com/ersinkoc/phonebox/releases/latest) and anything missing:
 
-1. **Checks the computer**: Windows x64; Linux x64 / ARM64 with glibc; macOS on Apple silicon or Intel.
+1. **Checks the computer**: Windows x64 / ARM64; Linux x64 / ARM64 with glibc; macOS on Apple silicon or Intel.
 2. **Downloads and checks the agent**: the download must match the release's SHA-256 checksums. With the
    [GitHub CLI](https://cli.github.com) 2.93.0 or later signed in, it also verifies the build provenance (`gh attestation verify`).
    No .NET to install: the agent is one self-contained program.
 3. **Installs adb if it is missing**, after asking. adb is the USB link to the phone. Setup gets it from winget, Homebrew or
    your distribution (apt, dnf, pacman, zypper), or from Google's download as a fallback.
-4. **Offers optional helpers** for more widgets. On Linux: `playerctl` for Now Playing, `pactl` for volume, and `xprintidle`.
+4. **Offers optional helpers** for more widgets. On Linux: `playerctl` for Now Playing, `pactl` for volume and the Control
+   Deck's audio widgets (package `pulseaudio-utils` on Debian, Ubuntu and Fedora, `libpulse` on Arch), `xprintidle`, and `rsvg-convert`
+   for app icons that are only SVG (`librsvg2-bin`; offered whenever it is missing, since ImageMagick's policy may refuse SVG).
    On macOS: `nowplaying-cli`.
 5. **Installs the agent for your user only**:
 
@@ -41,11 +43,15 @@ Setup installs the [latest release](https://github.com/ersinkoc/phonebox/release
    It adds a Start Menu shortcut on Windows, and asks whether to start PhoneBox at login: a Startup-folder shortcut
    on Windows, a systemd user service on Linux, a launchd agent on macOS.
 6. **Puts the app on the phone over USB**, if you want. It shows how to turn on USB debugging and waits for the phone.
-7. **Starts the agent** and opens its settings at <http://127.0.0.1:8765>.
+7. **Starts the agent** and opens its settings at <http://127.0.0.1:8765>. When another program has port 8765, setup
+   says which one (on Windows) and offers a free port instead; see [Another port than 8765](#another-port-than-8765).
 
 The agent installs for your user. System package managers may request administrator rights for missing dependencies;
 on Linux, setup asks before using `sudo`. Run it again
-any time to update or repair PhoneBox; settings and pairings are kept. Read [`setup.ps1`](../setup.ps1) or
+any time to update or repair PhoneBox; settings and pairings are kept. Both scripts skip devices listed under
+**Settings › General › Phone connection › Ignored USB devices**, even when passed an explicit serial. If the
+installer cannot verify the USB policy, it installs the desktop agent and skips the phone app.
+This also applies when an older agent cannot read the policy from an existing configuration. Read [`setup.ps1`](../setup.ps1) or
 [`setup.sh`](../setup.sh) before you run it if you like. With `-DryRun` / `--dry-run` it downloads and checks everything
 and changes nothing.
 
@@ -60,6 +66,7 @@ and changes nothing.
 | `-NoStart` | `--no-start` | Install only |
 | — | `--no-extras` | Do not offer the optional helpers |
 | `-Version 0.9.8` | `--version 0.9.8` | Install that release instead of the latest |
+| `-Port 8770` | `--port 8770` | Save that port for the settings page and the local API (1024–65535, not one browsers refuse such as 6000) instead of the saved one, 8765 unless changed |
 | `-DryRun` | `--dry-run` | Download and check, change nothing |
 
 To pass options:
@@ -76,12 +83,21 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
 
 <details><summary><b>Before you run it: warnings</b></summary>
 
-- **The Windows agent is not code-signed yet.** The [SignPath Foundation](../README.md#code-signing-policy) application is pending.
+- **The Windows agent is not code-signed yet.** [SignPath Foundation](../README.md#code-signing-policy) accepted the project; releases are signed once its release certificate is issued.
   Windows SmartScreen or an antivirus may warn about a new, unsigned program, and some antivirus engines have flagged
   it ([#69](https://github.com/ersinkoc/phonebox/issues/69)). Setup only installs a file that matches the release
   checksum. If your antivirus removes `PhoneBoxAgent.exe`, setup says so; restore it from quarantine or report it.
+- **"This script contains malicious content and has been blocked by your antivirus software"**
+  (`ScriptContainedMaliciousContent`) when you paste the `irm … | iex` line: Microsoft Defender scans a script that is
+  run straight from the internet and sometimes flags the setup script's own download-and-check code as suspicious
+  ([#789](https://github.com/ersinkoc/phonebox/issues/789)). Nothing was installed. Use the Windows installer
+  (`PhoneBox-<version>-win-x64-setup.exe`) or the agent zip from the
+  [latest release](https://github.com/ersinkoc/phonebox/releases/latest) instead; both are listed with their SHA-256
+  in `SHA256SUMS-<version>.txt`. These don't install adb, which the USB connection and installing the phone app over
+  the cable need: run `winget install Google.PlatformTools` (the agent finds it), or install the APK from the release
+  and pair the phone over Wi-Fi instead.
 - **Smart App Control** (Windows 11) blocks programs that are neither signed nor known to Microsoft. The agent is
-  not code-signed yet (signing through SignPath Foundation is pending, [#56](https://github.com/ersinkoc/phonebox/issues/56)),
+  not code-signed yet (signing through SignPath Foundation waits for its release certificate, [#56](https://github.com/ersinkoc/phonebox/issues/56)),
   so with Smart App Control on, Windows refuses to start it: "An Application Control policy has blocked this file"
   ([#69](https://github.com/ersinkoc/phonebox/issues/69)). Setup warns you first, still installs it, and explains
   if Windows blocks it. Please keep Smart App Control on: on older Windows builds it cannot be turned back on without
@@ -96,6 +112,24 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
 - **Linux USB permissions**: if `adb devices` shows `no permissions`, adb also needs udev rules. Install
   `android-sdk-platform-tools-common` on Debian/Ubuntu or `android-udev` on Arch. Some systems also need the
   `plugdev` group (`sudo usermod -aG plugdev $USER`, then log out and in). Setup points this out when it happens.
+- **Linux shortcuts that type or press keys** use `xdotool` on X11. On Wayland they use `wtype` (wlroots desktops such
+  as Sway and Hyprland) or `ydotool` (KDE Plasma and GNOME: neither offers ordinary programs the virtual keyboard
+  protocol `wtype` needs, and `wtype` fails there with "Compositor does not support the virtual keyboard protocol"). PhoneBox uses ydotool 0.1.x (Ubuntu 24.04's `ydotool`
+  package, `sudo apt install ydotool`; 1.x isn't supported yet), which needs no `ydotoold` but needs write access to
+  `/dev/uinput`. Give that access through a group of its own, not `input`: the `input` group can usually also read
+  the real keyboards (`/dev/input/event*`), and with them every password typed. For example:
+  `sudo groupadd --system uinput`, the udev rule `KERNEL=="uinput", GROUP="uinput", MODE="0660",
+  OPTIONS+="static_node=uinput"` in `/etc/udev/rules.d/60-uinput.rules`, `sudo usermod -aG uinput $USER`, then
+  restart. Any program you run can then send key presses and mouse input, as PhoneBox does. ydotool presses the keys
+  of a US layout, so on other layouts some characters come out different, and it types only ASCII.
+- **The Trackpad widget on Linux** moves the pointer with `xdotool` on X11. On Wayland (KDE Plasma, GNOME, wlroots)
+  xdotool reaches only XWayland windows, so it uses `ydotool` **1.x** (Ubuntu 26.04, Debian 13, Fedora and Arch
+  package it), whose `ydotoold` service must be running: 0.1.x can't hold a button or turn the wheel, so drag and
+  scroll would not work, and the agent's log says why. The same `/dev/uinput` access as above applies.
+  The Trackpad's multi-finger gestures (X11 and Wayland) need that access too: the agent plays them on a virtual
+  touchpad, "PhoneBox Trackpad", which is there while the Trackpad is in use, so the desktop's own touchpad gestures
+  run. PhoneBox doesn't change any permission itself: without the access the gestures are ignored, with one line in
+  the agent's log.
 - **On macOS**, the agent is signed with PhoneBox's own certificate, not an Apple Developer ID. The first time,
   macOS may ask whether it may control Music or Spotify (for Now Playing), or accept incoming connections (with Wi-Fi
   on). Shortcuts that press keys, and the Trackpad widget (its mouse events and its gestures), need *System Settings ›
@@ -103,24 +137,60 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
   carries over to later updates. Before 0.9.22 the agent was signed ad hoc, and macOS dropped the permission with every
   update, so after updating from an older version allow it once more: remove PhoneBoxAgent there with *−* and add it
   again, even if it is listed and switched on ([#269](https://github.com/ersinkoc/phonebox/issues/269)).
+- **The macOS app lives in the menu bar.** Running as `PhoneBox.app` it has no Dock icon or window; a phone icon in the
+  menu bar shows whether the phone is connected and offers Open Settings, Check for Updates (and Install update when
+  there is one), Restart Agent, Show Log, Open Config Folder, Start at Login and Quit. Start at Login adds a launchd
+  agent (`net.oxog.phonebox.app`) that opens the app, found by its bundle identifier so moving the app does not break it,
+  at your next login; it is greyed out while `setup.sh`'s own login agent exists (and `setup.sh` removes this one, so the
+  two never both start). Quitting from the system (logout, `osascript`) stops the agent the same way the menu's Quit does. The agent started by `setup.sh` or from a terminal has no menu bar icon; `--menu-bar` adds one,
+  `--no-menu-bar` (or `PHONEBOX_NO_MENU_BAR=1`) removes it from the app.
 - **Windows USB drivers**: if the phone never appears, Windows may need its USB driver. Google phones use the
   Google USB Driver; other brands have one on their support site.
 - **Scoop users**: setup stops if PhoneBox is installed with Scoop, so two copies don't fight over the same port.
   Keep using `scoop update phonebox`, or `scoop uninstall phonebox` first and then run setup.
-- **Windows on ARM** and **musl Linux** (Alpine) have no release build yet.
+- **musl Linux** (Alpine) has no release build yet.
 
 </details>
+
+#### Windows on ARM
+
+The first release with a native ARM64 package includes `PhoneBoxAgent-<version>-win-arm64.zip`.
+Run the Windows setup command above to install it, or extract the ZIP and run `PhoneBoxAgent.exe`.
+The setup script selects ARM64 even when PowerShell itself is running under emulation. Windows on ARM requires Windows 11.
+
+For older releases, try the portable `win-x64` ZIP using [Windows 11 x64 emulation](https://learn.microsoft.com/en-us/windows/arm/apps-on-arm-x86-emulation).
+Update a portable copy manually. Wi-Fi pairing below works without Android USB drivers.
 
 ### 2. Connect the phone
 
 - **Over USB** (recommended): it wakes the phone on plug-in, updates the app and falls back to USB when Wi-Fi drops.
   The phone needs Android 5.0 or later (Android 6 or later recommended) with USB debugging turned on:
-  1. *Settings › About phone*: tap *Build number* seven times.
-  2. *Developer options*: turn on *USB debugging*. On Xiaomi, Redmi and POCO, also turn on *Install via USB*.
-  3. Plug the phone in with a data cable and answer *Allow USB debugging?* with *Allow*.
+  1. *Settings › About phone*: tap *Build number* seven times (on Xiaomi, Redmi and POCO: *MIUI version* or *OS
+     version*).
+  2. *Developer options*: turn on *USB debugging*. On Xiaomi, Redmi and POCO (MIUI / HyperOS), also turn on
+     *Install via USB* and *USB debugging (Security settings)*, then **restart the phone**: without the second switch
+     MIUI refuses the wake-up and keep-awake commands, and it only takes effect after a restart.
+  3. Plug the phone in with a data cable and answer *Allow USB debugging?* with *Allow*. On MIUI, installing the
+     app over USB also asks for a confirmation on the phone (on some versions for updates too), and the install is
+     cancelled (`INSTALL_FAILED_USER_RESTRICTED`) if nobody answers it in time.
 
-  Setup installs the app, or use *Settings › General › Install the phone app* later. Then the phone wakes up and
-  opens the panel whenever it is plugged in.
+  4. **Trust the phone on the computer.** The first time a phone is plugged in, the settings page shows *A phone on USB
+     is waiting for you to trust it* at the top, and **Settings › General › Phone connection** lists it with **Trust**
+     and **Ignore device** (Windows also shows a notification from the tray icon; macOS and Linux a desktop
+     notification where there is one). Until you click **Trust**, PhoneBox leaves that phone alone: it reads no key from
+     it, sets up no tunnel and writes nothing to it. *Allow USB debugging?* is asked on the phone, so it says nothing
+     about whose phone it is; this question is asked on the computer. Trust only your own phone: a trusted phone gets
+     the panel and the Wi-Fi pairing data. The phone chosen under **Phone to use** counts as trusted. **Ignore device**
+     puts it with the *Ignored USB devices*. A phone trusted once stays trusted under its USB serial; to take it back,
+     remove the serial from `trustedUsbSerials` in `config.json`.
+
+     The first start after updating from a version without this question trusts the phones the agent already used
+     (the USB phones it had a key from, the one under **Phone to use** and the phones remembered for Wi-Fi ADB), and a
+     phone that is on the cable during the first two minutes after the update, so nothing changes for a phone that
+     stays plugged in. A phone plugged in later is asked about.
+
+  Setup installs the app, or use *Settings › General › Install the phone app* later. Once the phone is trusted, it
+  wakes up and opens the panel whenever it is plugged in.
 - **Over Wi-Fi only**, with no developer options or adb: install the APK from the
   [release page](https://github.com/ersinkoc/phonebox/releases/latest) on the phone. Then on the computer turn on
   *Settings › General › Wi-Fi & Tailscale*, click **Pair a phone over Wi-Fi** and scan the QR code (see
@@ -128,11 +198,47 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/setup.sh | b
 
 The settings are at <http://127.0.0.1:8765>, on Windows also from the tray icon.
 
+**Setup guide.** On a computer that no phone has connected to yet and whose pages are still the ones PhoneBox ships,
+**Settings › Pages** opens with a **Set up PhoneBox** card above the page tabs. Step 1 shows the USB state live (the three
+phone-side steps above, *Tap Allow on the phone*, *Install the phone app*, and **Trust** for a phone that waits for it)
+or turns on Wi-Fi pairing for you: after you
+confirm, it switches Wi-Fi on, saves, restarts the agent for a moment and opens the pairing codes when the page comes back.
+Step 2 picks a look (a short list of pages built from the templates) and your city for the weather; step 3 saves and shows
+the first page on the phone. **Skip** hides the card for this browser tab, **Don't show again** for good, and the
+**Setup guide** row under **Layout** in the index opens it again at any time.
+
+#### Another port than 8765
+
+If another program needs port 8765, choose another one under *Settings › System › Local port*, click **Save**, then
+**Restart to apply**: the settings page then opens at the new address, and the AI agent hooks you installed (Claude
+Code, Codex, Cursor, WorkBuddy, Pi) are moved to it when the agent starts. Hooks in a WSL distro that is not running
+then stay on the old port: start the distro, then restart the agent. The
+[GitHub Copilot CLI bridge](COPILOT-CLI.md#3-connect-it-to-phonebox) is not moved: set its `PHONEBOX_URL` to the new
+address yourself. Spotify's redirect address contains the port, so change it in your Spotify app too. The phones are
+not affected: over USB the phone keeps its own port 8765, and Wi-Fi has its own port. The port must be between 1024 and
+65535 and not one browsers refuse to open (such as 6000), and **Save** refuses a port another program already holds.
+
+Setup does the same: when another program has the saved port, it offers a free one (with `-Yes` / `--yes` it takes
+it), and `-Port <port>` / `--port <port>` saves the one you choose. Running setup again keeps the saved port. The
+Start-with-Windows shortcut, the systemd service and the launchd agent start PhoneBox without a port: it reads the
+saved one. When the port is taken and the agent can't start to show its settings, you can also set `"port"` in
+`config.json` in the settings folder (see the table above) and start it again.
+
 ### Other ways to install
 
 - **Manual download**: the [release](https://github.com/ersinkoc/phonebox/releases/latest) has the signed Android
-  APK and agents for Windows x64, Linux x64/ARM64 and macOS Apple silicon/Intel, with SHA-256 checksums and build
-  provenance. Unzip the agent and run it. It can update itself only from the install folder in the table above.
+  APK and agents for Windows x64/ARM64, Linux x64/ARM64 and macOS Apple silicon/Intel, with SHA-256 checksums and build
+  provenance. Unzip the agent and run it. On Linux, take the `.tar.gz` instead: it unpacks with the agent ready to run
+  (`tar -xzf PhoneBoxAgent-<version>-linux-x64.tar.gz`), while the agent from the zip needs `chmod +x PhoneBoxAgent` first.
+  Linux also has a `.deb` and an `.rpm` that your package manager installs and updates (see
+  [Linux packages](GUIDE.md#linux-packages-deb-and-rpm)).
+  It can update itself only from the install folder in the table above. On a Mac,
+  the `.dmg` holds `PhoneBox.app`: drag it to Applications (or `~/Applications`) and open it. It has no window; the settings
+  are at http://127.0.0.1:8765. If you installed with `setup.sh`, that agent is already running and holds the port, so first quit it
+  and run `launchctl unload ~/Library/LaunchAgents/net.oxog.phonebox.agent.plist` (otherwise opening the app only reopens its settings,
+  and the login job starts the old agent again). It is not notarized, so macOS blocks it the first time: open it once, then allow it in *System Settings › Privacy &
+  Security › Open Anyway* (right-click › Open works only up to macOS 14). The Accessibility permission is recorded per
+  app, so allow PhoneBox there once more when you move between this app and an agent started from the zip or `setup.sh`.
 - **Scoop** (Windows), which can then put the app on the phone from *Settings › General › Install the phone app*:
 
   ```powershell
@@ -140,8 +246,17 @@ The settings are at <http://127.0.0.1:8765>, on Windows also from the tray icon.
   scoop install main/adb phonebox/phonebox
   ```
 
+- **Linux in a container on a QNAP NAS**: [QNAP.md](QNAP.md) runs the agent in Container Station, for a panel that
+  stays on without the computer, paired over Wi-Fi.
 - **winget**: a package (`ersinkoc.PhoneBox`) is prepared in [`packaging/winget`](../packaging/winget) for
   winget-pkgs. Once it is accepted, `winget install ersinkoc.PhoneBox` will install it.
+- **Windows x64 installer**: `PhoneBox-<version>-win-x64-setup.exe` on the release installs for the current user (no
+  administrator), into the folder the agent updates itself in, with a Start Menu shortcut and an optional *Start PhoneBox
+  with Windows*. Uninstall it from *Settings › Apps*; your settings are kept. The agent updates itself from the release,
+  so *Apps & features* keeps showing the version the installer wrote (the one first installed); *Settings › General ›
+  Updates* shows the running one. Run again with nothing ticked to turn *Start with Windows* off (a silent run with no
+  `/TASKS=` or `/MERGETASKS=` leaves it as it is). The installer is not code-signed, and neither is the agent yet (see
+  above), so SmartScreen may ask once: *More info › Run anyway*.
 - **From source** (for development): needs the [.NET 10 SDK](https://dotnet.microsoft.com/download) and `adb`. To build
   the phone app it also needs **JDK 17** and **Android SDK Platform 35** (for example through Android Studio), with
   `JAVA_HOME` set and `ANDROID_HOME` or `android/local.properties` (`sdk.dir`) pointing at the SDK.
@@ -184,6 +299,11 @@ curl -fsSL https://raw.githubusercontent.com/ersinkoc/phonebox/main/scripts/unin
 Without options it removes the program and the start-at-login entry and keeps the settings. `-Purge` / `--purge` also
 deletes the settings, and `-Apk` / `--apk` removes the app from the connected phone.
 
+If you uninstall PhoneBox while **power standby** is on, the phone may keep *stay awake while charging* switched off.
+Turn standby off first (**Settings › General › Display › Power standby: Off**), which puts the setting back. If it is
+already off, turn *Stay awake* back on in the phone's Developer options, or run
+`adb shell settings put global stay_on_while_plugged_in 7` (use your own value if it was different).
+
 ### What works where
 
 <details><summary><b>Full platform compatibility</b></summary>
@@ -191,42 +311,63 @@ deletes the settings, and `-Apk` / `--apk` removes the app from the connected ph
 | | Windows | Linux | macOS |
 |---|---|---|---|
 | CPU, RAM, network, disks, ping | ✓ | ✓ | ✓ |
-| CPU temperature | LibreHardwareMonitor | ✓ (hwmon) | — |
-| GPU load, VRAM, temperature | Any vendor (Windows GPU counters); NVIDIA adds power, fan and clocks (`nvidia-smi`), AMD / Intel add them with LibreHardwareMonitor | NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915` / `xe`: load and clock) | Apple silicon (`ioreg`) |
-| Now playing + controls | ✓ (any app) | ✓ (MPRIS via `playerctl`) | System media, including browser video, with `nowplaying-cli`; Spotify and Music fallback |
+| CPU temperature | LibreHardwareMonitor, or MSI Afterburner while it runs | ✓ (hwmon) | — |
+| CPU power | LibreHardwareMonitor, or MSI Afterburner while it runs | RAPL, where the agent may read it (most distributions allow only root) | — |
+| GPU load, VRAM, temperature | Any vendor (Windows GPU counters); NVIDIA adds power, fan and clocks (`nvidia-smi`), AMD / Intel add them with LibreHardwareMonitor | NVIDIA (`nvidia-smi`), AMD (`amdgpu` sysfs), Intel (`i915` / `xe`: load and clock) | Apple silicon (`ioreg`); a discrete AMD GPU or eGPU in an Intel Mac adds its memory, temperature and power |
+| Now playing + controls | ✓ (apps in Windows' media controls) | ✓ (MPRIS via `playerctl`) | System media, including browser video, with `nowplaying-cli`; Spotify and Music fallback |
 | Volume | ✓ | ✓ (`wpctl` / `pactl`) | ✓ |
+| Control Deck: audio devices, microphone, per-app volume | ✓ | ✓ (`pactl`) | — (system output only) |
+| Control Deck: display brightness | ✓ (DDC/CI, laptop panel) | KDE Plasma 6.2 or later (its own brightness service: laptop panel and external monitors) | — |
 | Processes, end one / all | ✓ | ✓ (your own) | ✓ (your own) |
-| App icons | ✓ | ✓ (icon theme) | ✓ (app bundles) |
-| Shortcuts, lock, screen off | ✓ | ✓ (`loginctl`, `xset`) | ✓ (`open`, `pmset`) |
+| App icons | ✓ | ✓ (icon theme; SVG-only icons, as most KDE and GNOME apps have, need `rsvg-convert` from `librsvg2-bin` or ImageMagick) | ✓ (app bundles) |
+| Shortcuts, lock, screen off | ✓ (and `builtin:screens`: off and back on from one key, per monitor over DDC/CI) | ✓ (`loginctl`; screen off: `xset` on X11, `kscreen-doctor` on KDE Plasma Wayland, Mutter over D-Bus on GNOME Wayland, `hyprctl` on Hyprland) | ✓ (`open`, `pmset`) |
 | Command widgets | PowerShell | bash | zsh |
 | Claude / Codex quotas & sessions, GitHub, webhooks | ✓ | ✓ | ✓ (Claude token from the Keychain) |
-| Tray icon | ✓ | — (settings in the browser) | — |
-| Start at login | Startup folder | systemd user service | launchd agent |
+| Tray icon | ✓ | — (settings in the browser) | Menu bar icon when run as `PhoneBox.app`; none for the agent `setup.sh` starts |
+| Start at login | Startup folder | systemd user service | launchd agent (`setup.sh`, or PhoneBox.app's *Start at Login*) |
+
+On Windows, Now playing shows the apps that appear in Windows' own media controls (the panel above the volume in Quick Settings): Spotify, browsers, Media Player and most streaming apps. A player that does not report itself there, such as VLC 3, stays blank on the phone. While no other app is in those controls, play / pause sends the keyboard's media key, which such a player may act on (VLC does when its media keys are global hotkeys or it is in front), but the phone cannot tell whether it plays.
+Some players report the track without a playback timeline, so the progress bar stays at zero. NetEase Cloud Music 3.1.41 reports the duration and position after you install the optional [InfLink-rs](https://github.com/apoint123/inflink-rs) plugin and restart the player.
+To check what your player reports, open `/api/media` at the settings page address (`http://127.0.0.1:8765/` by default) while a track is playing. Check `media.durMs` for the duration and refresh to see whether `media.posMs` advances.
+
+On Linux, if your player reports cover art on a local server, open **Settings › Widgets & data › Now playing artwork** and enter the server's origin under **Trusted artwork server**. For example, use `http://localhost:8096` if Feishin reports Jellyfin artwork at that address. Match the scheme, hostname and port in `playerctl metadata mpris:artUrl`. Clear the setting to restore public-only HTTP(S) artwork downloads.
 
 On macOS, `nowplaying-cli` supplies system media metadata and cover art. The agent labels matching Safari or Chrome tabs as YouTube or YouTube Music. The progress bar advances from the last position supplied by macOS; Safari may report an outdated starting position. Volume follows the selected system output. When macOS does not expose its volume, an optional `m1ddc` installation can read it from a compatible display; display volume is read only in PhoneBox. Unsupported outputs show `n/a`. Apple silicon GPU usage comes from IORegistry when macOS exposes it; temperature, power and VRAM figures may remain unavailable.
 
 </details>
 
 Optional extras that light up more widgets: the [GitHub CLI](https://cli.github.com) (`gh auth login`), Claude Code,
-Codex, and [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) with its web server on
-port 8085 for the CPU temperature and, on AMD and Intel graphics cards, the hot spot, memory temperature, board power in
+Codex, and [LibreHardwareMonitor](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor) with its web server
+running for CPU temperature and, on AMD and Intel graphics cards, the hot spot, memory temperature, board power in
 watts, fan speed and clocks. Without it Windows still reports any GPU's load, VRAM, temperature and power share; NVIDIA
 cards get the full set from `nvidia-smi`. A PC with two GPUs (a graphics card and the processor's integrated one) shows
-both: the card is the main GPU, the GPU details widget can show either.
+both: the card is the main GPU, the GPU details widget can show either. If you run MSI Afterburner (for example for
+RivaTuner's overlay) and not LibreHardwareMonitor, PhoneBox reads the CPU temperature and power from Afterburner's
+monitoring instead, as long as its CPU temperature and CPU power graphs are switched on (Afterburner's
+**Settings › Monitoring**); Settings › Pages then says *Sensor source connected · MSI Afterburner*.
 
 #### LibreHardwareMonitor on Windows
 
-PhoneBox reads LibreHardwareMonitor's sensor list from `http://127.0.0.1:8085/data.json` whenever it is there; there
-is nothing to turn on in PhoneBox.
+PhoneBox reads LibreHardwareMonitor's sensor list from `http://127.0.0.1:8085/data.json` by default.
 
 1. Download the latest release from
    [LibreHardwareMonitor's releases](https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases), unzip it
    to a folder of its own and start `LibreHardwareMonitor.exe` **as administrator** (CPU temperatures and several GPU
    sensors need it).
-2. In its menu choose **Options › Remote Web Server › Run**. The port stays **8085** (PhoneBox only looks there).
-3. Check it in a browser on the PC: <http://127.0.0.1:8085/data.json> should show a long JSON text. Within a few
-   seconds the CPU temperature and the extra GPU values appear on the phone.
+2. In its menu choose **Options › Remote Web Server › Run**. If you use a different port, set the same port in
+   the **LibreHardwareMonitor** section below the preview in PhoneBox Settings › Pages, then click **Save**.
+3. Check `http://127.0.0.1:<port>/data.json` in a browser on the PC. PhoneBox shows the CPU temperature, package power
+   and extra GPU values as your hardware reports them. If the previous port was unavailable, the next reading can take
+   up to 30 seconds.
 4. To keep it running: **Options › Start Minimized**, **Minimize To Tray** and **Run On Windows Startup**.
+
+PhoneBox reads NVIDIA cards with `nvidia-smi` as well, one long-running process, only while a panel shows GPU data (a GPU
+metric or chart, the GPU, Meters or Pet widget on an enabled page). Every `nvidia-smi` query wakes a laptop's discrete GPU,
+so on Linux, where the kernel tells a sleeping GPU from an awake one without waking it, PhoneBox asks only while the GPU is
+awake anyway: after ten seconds at 0 % it stops asking and lets the GPU sleep, and while it sleeps the panel shows it at
+0 %. If your screens go black for a moment while PhoneBox runs (some drivers do that while `nvidia-smi` asks the card),
+turn off **Read NVIDIA cards with nvidia-smi** in the same section: `nvidia-smi` is then never started, and
+LibreHardwareMonitor, or Windows' own GPU counters, supply the GPU readings.
 
 The web server answers on every network the PC is on. If Windows Firewall asks, PhoneBox only needs it on this
 computer, so you can leave the network access unchecked. Menu names are those of recent LibreHardwareMonitor versions
@@ -249,7 +390,19 @@ Then pair the phone in one of two ways:
   to confirm a code that the window also shows. No developer options, USB debugging or adb needed. The QR code holds
   the PC's addresses, its certificate fingerprint and a one-time code (5 minutes, single use), never the key itself.
   A phone paired this way only uses Wi-Fi: plugging it into the PC does not wake it or open the panel, there is no
-  USB fallback when Wi-Fi drops, and app updates are installed from the release page instead of over USB.
+  USB fallback when Wi-Fi drops, and app updates come over Wi-Fi when you tap the update notice (see [Updates](#updates))
+  instead of over USB.
+- **Without a cable and without a camera:** a phone whose camera cannot scan the QR code (a broken camera, a screen
+  the camera cannot read) pairs with the same link as text. In the **Pair a phone over Wi-Fi** window click **Copy the
+  pairing link**, send the link to the phone (a note to yourself, a message to your own account, a file share), and
+  copy it there. In the app tap the red **PC not connected** label at the top (or open the page overview and tap
+  **Wi-Fi**), then tap **Paste a pairing link**. The app reads the clipboard only when you tap it, accepts only one
+  complete pairing link (anything else is refused with a message and nothing is paired), and then asks the same
+  question as for the QR code: the computer, its addresses and the check code the window shows. Compare the code
+  before you tap **Pair**. The link is the QR code as text: the same 5 minutes, the same single use, so copy it again
+  if it expired. **Send the link only to your own device: anyone who has it, within those 5 minutes, can pair.** There
+  is no short code to type on the phone instead: a short code cannot carry the certificate fingerprint that the phone
+  pins, so it would not protect against another computer on the network answering in your computer's place.
 - **Over USB:** plug the phone in once.
 
 Either way the phone gets the PC's addresses, a secret key and the fingerprint of the agent's self-signed TLS
@@ -259,21 +412,88 @@ uses.
 
 - The phone and the PC need to be on the same network. If they are not (separate Wi-Fi networks, another
   building…), install [Tailscale](https://tailscale.com) on both: the agent offers its Tailscale address too.
+- If the PC is behind a second router or NAT, add its reachable IPv4 address under
+  **Settings › General › Wi-Fi & Tailscale › Extra addresses**. Save and restart. They are offered before the
+  detected addresses; up to 6 are kept, and the phone reads at most 8 addresses in all. Only private LAN and Tailscale
+  ranges are accepted; public addresses, host names and loopback addresses are ignored.
 - Windows Firewall asks once when Wi-Fi is turned on; allow it for the network types you use.
 - The screen stays on, so the phone still needs a charger — just not necessarily the PC.
 
 With several computers (each paired once over USB), the page overview on the phone lists them and switches between
-them over Wi-Fi.
+them over Wi-Fi. Hold one there to give it an icon and a colour; the phone keeps them with its paired computers.
 
 ## Updates
 
 The agent checks the latest GitHub release every 6 hours (or **Settings › General › Updates › Check now**) and, with
-automatic updates on, installs the new APK on the phone with `adb install -r` while it is plugged in (no prompt on the
-phone; over Wi-Fi the panel shows "plug in USB to update") and replaces its own files, then restarts. Android only
-accepts an update signed with the same key as the installed app; the agent never uninstalls to force one.
+automatic updates on, installs the new APK on the phone with `adb install -r` while it is plugged in or connected over
+[Wi-Fi ADB](#updating-the-app-over-wi-fi-adb-android-11-or-later) (no prompt on the phone) and replaces its own files,
+then restarts. Android only accepts an update signed with the same key as the installed app; the agent never
+uninstalls to force one.
+A phone on PhoneBox's own Wi-Fi link (one whose USB port only charges, for example) updates itself when you tap the
+update notice on the panel's status line: it gets the new APK from the agent over the paired connection, and Android
+asks you to allow PhoneBox to install apps (the first time) and to confirm the install. The agent fetches the APK from
+the release and checks it against the release checksums while an app update is pending; if it is not ready yet, the
+panel says so and you tap again a minute later. Unpin the panel first: while it is pinned, Android hides the install
+screens. An app from before this feature still shows "plug in USB to update"; update it once
+from the release page or over USB.
+**See changelog**, next to Check now, shows the release notes between the installed version (the older of the agent
+and the phone app) and the latest release, newest first; it asks GitHub for them only when you open it.
 When GitHub turns away anonymous requests (it answers 503 / 504 now and then), the agent asks again with the
 [GitHub CLI](https://cli.github.com)'s token if `gh` is signed in; the token only goes to `api.github.com`.
+A Mac agent running from `PhoneBox.app` (the `.dmg` of a release) updates the same way, by replacing the whole app: it
+downloads the release's `PhoneBox-<version>-<rid>.dmg`, checks it against the release checksums and the new app's signature, swaps it
+in and restarts. The app must sit in a folder you can write to, such as `~/Applications`.
 See the [changelog](../CHANGELOG.md).
+
+### Updating the app over Wi-Fi ADB (Android 11 or later)
+
+A phone with Android 11 or later can take app updates without the cable through Android's own *Wireless debugging*.
+This is adb over Wi-Fi, separate from PhoneBox's own Wi-Fi pairing above (which needs no developer options):
+
+1. Put the phone on the same network as the computer and turn on *Developer options › Wireless debugging*.
+2. Tap *Pair device with pairing code*. In **Settings › Phone connection › Wi-Fi ADB**, enter the IP address and port
+   the phone shows under the code (for example `192.168.1.20:37000`) and the six-digit code, and click **Pair**.
+3. Enter the IP address and port shown on the *Wireless debugging* screen itself (the same IP, another port) and
+   click **Connect**. Pairing often connects by itself (by mDNS); then the phone is listed already.
+
+A phone you connect this way with **Remember this phone** ticked (next to **Connect**; off by default) is
+**remembered**, and listed under **Remembered phones** with its status. While **Reconnect remembered phones
+automatically** is on (off by default: turn it on to use this), the agent connects a remembered phone again by itself when it drops off: at once, then after 5 s, 10 s, 20 s
+and so on, at most every 5 minutes, with a little randomness so several phones don't all try in the same second.
+When the phone has picked a new port (Wireless debugging was turned off and on), the agent finds it in adb's mDNS list
+and saves the new address. It keeps a connection only when the phone at that address reports the remembered serial
+number; another device there is disconnected, and that address is not tried again. Only remembered phones are ever
+connected, only at an IP address on your network (or Tailscale), and adb's own pairing still decides whether the phone
+lets this computer in: a phone that refuses shows **Refused: pair again**.
+
+Each remembered phone has its own switch and a choice of connection:
+
+- **Automatic (USB when plugged in)**: USB while the cable is in, Wi-Fi ADB when it is not.
+- **USB only**: never connected over Wi-Fi.
+- **Wi-Fi preferred**: Wi-Fi ADB even with the cable in (the cable then only charges), USB while Wi-Fi can't be reached.
+
+**Disconnect** lets go of the phone's Wi-Fi connection, and the agent leaves it disconnected, across restarts too,
+until you connect it again or change its settings. **Forget** removes it. A phone under **Ignored devices**, by any of
+its serials, is never connected or used over Wi-Fi either, and while **Phone to use** names a phone, no other
+remembered phone is connected. **Phone to use** naming a phone's Wi-Fi serial uses that connection even with the cable
+in.
+
+A remembered phone's Wi-Fi connection is used with **Phone to use** empty, like a USB phone. To use only that phone,
+choose it under **Phone to use** by its serial number (listed with its name): it is then followed across ports. A
+phone adb reaches over the network that is *not* remembered is still set up and updated only when **Phone to use**
+names exactly its adb serial. adb lists a Wi-Fi phone by its address (`192.168.1.20:41000`) or, when it found it by
+mDNS, by a name like `adb-<serial>-<id>._adb-tls-connect._tcp`, and may list it both ways; the agent uses one, and
+**Phone to use** and **Ignored USB devices** show it as one entry (ignoring it ignores both names). Both lists show each
+phone's name (the one set under Settings › About phone › Device name on the phone, else its model) next to its serial,
+read over adb in the background while the settings page is open. If **Phone to use** names a phone that is not
+connected, a warning says so: while it is set, no other phone is set up or updated. A device that hasn't accepted this
+computer's adb key yet is named in a warning, so you know to allow USB debugging on the phone.
+
+The remembered phones (serial number, name, last address and the two choices, nothing secret) are kept in
+`wifi-adb-phones.json` next to `config.json`, readable only by you. The pairing code is used once and never saved; adb
+keeps the pairing, and while mDNS discovery is on in adb (the default in current Platform Tools) it can also reconnect
+the phone by itself. If mDNS is blocked on your network, a new port needs another **Connect**. To end it all, forget
+the phone here and remove this computer on the phone under *Paired devices*, or turn Wireless debugging off.
 
 ## FAQ & troubleshooting
 
@@ -283,6 +503,52 @@ Is the agent running (tray icon)? Run `adb devices`: the phone must be listed as
 accept the USB debugging prompt on the phone. If several devices are connected, pick the phone under
 **Settings › General › Phone connection**. Over Wi-Fi, check that Wi-Fi is enabled on the agent, pair with the
 QR code or over USB, and allow the agent through the firewall for your private network.
+
+If `adb devices` itself doesn't answer, the adb server is hung. The agent tries to restart a local adb server that has
+been hung for a minute, which also ends other tools' adb sessions (Android Studio, scrcpy). It doesn't while the phone
+app is being installed, or when `ADB_SERVER_SOCKET` or `ANDROID_ADB_SERVER_ADDRESS` points adb at a server on another
+machine, and it tries at most once every 5 minutes. It ends the server's process, found with `netstat` on Windows and
+`lsof` (or `ss` on Linux) elsewhere. When `agent.log` says the process couldn't be found and it is "only asking it to
+stop", the agent could only send `adb kill-server`, which a hung server may ignore: the restart may not have happened.
+
+To recover at once from a local adb server, end `adb.exe` in Task Manager (`pkill adb` on Linux and macOS):
+`adb kill-server` asks the server itself, so a hung one may not answer it. With `ADB_SERVER_SOCKET` or
+`ANDROID_ADB_SERVER_ADDRESS` pointing at another machine, restart the adb server on that machine instead.
+</details>
+
+<details><summary><b>Xiaomi, Redmi or POCO: the phone doesn't wake, or the app won't install over USB.</b></summary>
+
+When `agent.log` keeps saying `failed to wake phone … ADB exited with code 255` while the phone stays connected, or
+adb reports `Injecting to another application requires INJECT_EVENTS permission`, MIUI is probably blocking input and
+settings changes over adb: turn on *Developer options › USB debugging (Security settings)* and **restart the phone**;
+the switch has no effect until then. (Code 255 alone can also mean the USB connection dropped; see the next entry.) MIUI may ask you to sign in to a Mi account to turn it on.
+
+When an install over USB ends with `INSTALL_FAILED_USER_RESTRICTED: Install canceled by user`, either MIUI asked
+for a confirmation on the phone and nobody answered it in time, or installs over USB are restricted on the phone
+(*Install via USB* alone doesn't lift that; look for *USB installation management* or a similar entry in MIUI's
+security or permissions settings, as the name varies by version). Install again and confirm on the phone, or copy the APK to
+the phone (`adb push PhoneBox-<version>.apk /sdcard/Download/`, with `-s <serial>` from `adb devices` when more
+than one device is connected), check it against the release's
+`SHA256SUMS-<version>.txt`, and install it
+from the phone's file manager.
+</details>
+
+<details><summary><b>The phone only charges after the computer is switched on, until I plug the cable in again.</b></summary>
+
+Some computers cut the power of their USB ports when they are off. At the next start the port has power again well before
+Windows, macOS or Linux answers on it; after about 5 seconds without an answer the phone takes the port for a wall
+charger, and stays with that ([#1825](https://github.com/ersinkoc/phonebox/issues/1825)). Turn on **Settings › General ›
+Phone connection › Reconnect the phone when the computer starts** (off by default, a phone with USB-C and Android 9 or later).
+
+The agent then keeps a small script on the phone, started over adb each time the phone connects on the cable. When a port
+looked like a computer for a few seconds and then like a charger, the script makes the phone detect it again, as a replug
+would, every 20 seconds or so for about 5 minutes; the screen may light up meanwhile. A wall charger, or a computer you
+switch off, does not set it off. A port that only charges but answers like a computer for its first seconds does (some
+car ports, power banks, monitors and USB-A chargers): it refuses the swap, so nothing else changes, but the phone stops
+charging for a few seconds at each try, up to 15 times. After a restart of the phone the script is gone until the phone
+has connected once. It writes what it does to `/data/local/tmp/phonebox-usb.log` on the phone (times and states only). On a phone whose kernel has no USB-C port class (a micro-USB phone or tablet, often on a custom ROM) the script ends at
+once and changes nothing.
+Tried on a Pixel 6 with Android 17.
 </details>
 
 <details><summary><b>The phone keeps dropping off USB.</b></summary>
@@ -290,11 +556,17 @@ QR code or over USB, and allow the agent through the firewall for your private n
 The panel carries on over Wi-Fi when Wi-Fi is on, and **Settings › General › Phone connection** says what the phone
 itself sees: if it is charging but has no USB data connection, the cable or the port only carries power — try another
 cable, or a port straight on the computer instead of a hub or a front-panel port. Updates of the phone app need USB.
+
+On some Samsung phones the USB data link restarts each time charging stops, starts or changes speed, and adb sees
+the phone go away for a few seconds. **Protect battery** (charging stops at 85 % and starts again below it) does
+this every few minutes, and fast charging can too. Turning Protect battery off made the drops rare on a Galaxy A31
+(Android 11), but not gone ([#410](https://github.com/ersinkoc/phonebox/issues/410)); there, Wi-Fi with the phone on
+a charger of its own works without drops.
 </details>
 
 <details><summary><b>Some widgets show "—" or "No data".</b></summary>
 
-GPU values come from Windows itself (the temperature, as in Task Manager, needs Windows 10 2004 or later and a WDDM 2.4 driver), `nvidia-smi` for NVIDIA cards, `amdgpu` sysfs on Linux, an Intel card's DRM usage counters on Linux, or IORegistry on Apple Silicon. An Intel card's load on Linux needs a kernel whose driver exposes busy counters in fdinfo (`i915` from kernel 5.19, `xe`); a card whose programs never report them shows no load. A program that starts using the GPU is picked up within about 30 seconds and counts from the reading after that, and programs of other users are counted only when Linux lets the agent read them (normally as root or with `CAP_SYS_PTRACE`). The GPU hot spot and an AMD or Intel card's watts, fan and clocks need LibreHardwareMonitor. CPU temperature needs LibreHardwareMonitor's web server on port 8085,
+GPU values come from Windows itself (the temperature, as in Task Manager, needs Windows 10 2004 or later and a WDDM 2.4 driver), `nvidia-smi` for NVIDIA cards, `amdgpu` sysfs on Linux, an Intel card's DRM usage counters on Linux, or IORegistry on Apple Silicon. An Intel card's load on Linux needs a kernel whose driver exposes busy counters in fdinfo (`i915` from kernel 5.19, `xe`); a card whose programs never report them shows no load. A program that starts using the GPU is picked up within about 30 seconds and counts from the reading after that, and programs of other users are counted only when Linux lets the agent read them (normally as root or with `CAP_SYS_PTRACE`). The GPU hot spot and an AMD or Intel card's watts, fan and clocks need LibreHardwareMonitor. Windows CPU temperature needs LibreHardwareMonitor's web server or a running MSI Afterburner,
 GitHub needs `gh auth login`, quotas and sessions need Claude Code / Codex to have been used on this PC.
 </details>
 
@@ -307,6 +579,47 @@ under **Settings › Security › Install from device storage**. The panel itsel
 affected. Thanks to [phongnguyen2277](https://github.com/phongnguyen2277) for finding this (#184).
 </details>
 
+<details><summary><b>On an x86 tablet the panel asks for a newer WebView, and the Play Store has none.</b></summary>
+
+Some older tablets have an Intel (x86) processor, such as the Galaxy Tab 3 10.1 (GT-P5200). On the one we tried, the
+Play Store offered no WebView or Chrome newer than 101, below the 105 the panel needs to scale widgets. On a rooted
+device running LineageOS 14.1 (Android 7), LineageOS's own x86 WebView can replace the system one:
+
+1. Take `webview.apk` from the commit with
+   [WebView 119.0.6045.134](https://github.com/LineageOS/android_external_chromium-webview_prebuilt_x86/tree/91c9fde9772f760daebb73402e5f3dce9808f427)
+   (the APK is stored with Git LFS). 119 is the last Chromium for Android 7: from 120 on, WebView needs Android 8.0
+   (API 26), and the newer builds on that repository's default branch will not run on Android 7.
+2. Keep a copy of `/system/app/webview/webview.apk`, put the new APK in its place and restart the tablet.
+   `adb install -r` cannot do this, because the new APK is signed with a different key than the system one.
+3. On Android 7 to 9, Chrome can be the active WebView, and then replacing the system one changes nothing. Open
+   **Developer options › WebView implementation**, pick *Android System WebView* (or disable Chrome), and check that
+   the version is 105 or later under **Settings › Apps › Android System WebView**; the panel's update notice also
+   goes away.
+
+This worked on a GT-P5200 with LineageOS 14.1 (Android 7.1.2), where Chrome 101 is installed next to it. Without root
+there is no newer WebView for these devices.
+</details>
+
+<details><summary><b>The app closes by itself every few seconds or minutes, on a phone with a Mali GPU.</b></summary>
+
+Some phone GPU drivers (seen with MediaTek Helio and Mali: `adb logcat -b crash` shows `SIGSEGV` in `Chrome_InProcGp`,
+inside `/vendor/lib64/egl/libGLES_mali.so`, called from `glCopyTexSubImage2D`) seem to crash when the WebView draws blur,
+glass or filter effects (the exact trigger varies with the driver). The crash takes the whole app with it and nothing in the app can catch it, so it starts again
+and crashes again. From Android 11, PhoneBox notices this: after two native crashes within 15 minutes it switches
+itself to **safe graphics** for the following launches and shows a message once. Safe graphics turn off blur, glass
+(backdrop filter), blend and filter effects and the fades of large layers, and the panel keeps drawing on the GPU; it
+looks plainer but works the same. If the app crashes twice more within 15 minutes with the effects off, the panel is
+also drawn in software from the next launch, which can be slower, and a second message says so.
+
+To choose it yourself, long-press the page dots to open the page overview and tap **Graphics**: **Automatic** (the
+default: switch after two crashes, then stay on until you choose again), **Hardware** (never switch) or **Safe**
+(always; software drawing too after crashes with the effects off, as in Automatic). The choice is kept on that phone
+only. On Android 10 and older the app cannot tell why it ended, so it never switches by itself: pick **Safe** there.
+Choosing **Automatic** again forgets an earlier automatic switch, software drawing included, and tries the effects
+once more. Safe graphics are not a cure for a phone that closes the app for other reasons (low memory, a battery
+saver); `adb logcat -b crash` tells which it is.
+</details>
+
 <details><summary><b>I want the volume keys to change the phone's volume.</b></summary>
 
 Turn off **Settings › General › Display › The phone's volume keys switch pages**.
@@ -314,7 +627,8 @@ Turn off **Settings › General › Display › The phone's volume keys switch p
 
 <details><summary><b>The update was not installed on the phone.</b></summary>
 
-App updates need USB (Android installs them through adb without a prompt). They also need to be signed with the same
+Automatic app updates need USB or Wi-Fi ADB (Android installs them through adb without a prompt); over PhoneBox's own
+Wi-Fi link, tap the update notice on the panel and confirm the install on the phone. Updates also need to be signed with the same
 key as the installed app — if you built the app yourself, keep using your own release key.
 </details>
 

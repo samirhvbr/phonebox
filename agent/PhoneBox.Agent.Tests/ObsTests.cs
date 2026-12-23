@@ -23,6 +23,12 @@ public sealed class ObsTests : IDisposable
     private TaskCompletionSource? _inputsReady;
     private TaskCompletionSource? _inputsEntered;
     private WebSocket? _activeSocket;
+    private volatile bool _virtualCamActive;
+    // request types the fake OBS refuses (requestStatus.result false)
+    private readonly HashSet<string> _refuse = [];
+    private object[] _inputs = [new { inputName = "Mic/Aux" }];
+    // inputs whose volume and mute requests the fake OBS refuses, with obs-websocket's status code
+    private readonly Dictionary<string, int> _refuseInput = [];
 
     public ObsTests()
     {
@@ -79,15 +85,26 @@ public sealed class ObsTests : IDisposable
                     "GetSceneList" => new { currentProgramSceneName = _scene, scenes = new[] { new { sceneName = "BRB" }, new { sceneName = "Desk" }, new { sceneName = "Camera" } } },
                     "GetSpecialInputs" => new { mic1 = "Mic/Aux" },
                     "GetInputMute" => new { inputMuted = true },
-                    "GetInputList" => new { inputs = new[] { new { inputName = "Mic/Aux" } } },
+                    "GetInputList" => new { inputs = _inputs },
                     "GetInputVolume" => new { inputVolumeMul = 0.65 },
                     "GetSceneItemList" => new { sceneItems = new[] { new { sceneItemId = 7, sourceName = "Webcam", sceneItemEnabled = true } } },
                     "GetSceneTransitionList" => new { transitions = new[] { new { transitionName = "Fade" } } },
                     "GetCurrentSceneTransition" => new { transitionName = "Fade", transitionDuration = 300 },
                     "GetReplayBufferStatus" => new { outputActive = true },
-                    "GetVirtualCamStatus" => new { outputActive = false },
+                    "GetVirtualCamStatus" => new { outputActive = _virtualCamActive },
                     _ => new { },
                 };
+                bool refused;
+                lock (_refuse) refused = _refuse.Contains(type);
+                var code = 500;
+                if (type is "GetInputVolume" or "GetInputMute" && _refuseInput.TryGetValue(d["requestData"]!["inputName"]!.GetValue<string>(), out var inputCode))
+                    (refused, code) = (true, inputCode);
+                if (refused)
+                {
+                    await Send(new { op = 7, d = new { requestType = type, requestId = d["requestId"]!.GetValue<string>(), requestStatus = new { result = false, code, comment = "refused by the test" } } });
+                    continue;
+                }
+                if (type == "StopVirtualCam") _virtualCamActive = false;
                 if (type == "ToggleRecord") _recording = !_recording;
                 if (type == "SetCurrentProgramScene") _scene = d["requestData"]!["sceneName"]!.GetValue<string>();
                 await Send(new { op = 7, d = new { requestType = type, requestId = d["requestId"]!.GetValue<string>(), requestStatus = new { result = true, code = 100 }, responseData = data } });
@@ -169,6 +186,100 @@ public sealed class ObsTests : IDisposable
             }
         }
         finally { await obs.StopAsync(default); }
+    }
+
+    private static string[] InputNames(JsonObject deck) => [.. deck["inputs"]!.AsArray().Select(i => i!["name"]!.GetValue<string>())];
+
+    [Fact]
+    public async Task DeckListsOnlyInputsWithAudio()
+    {
+        // inputKindCaps are OBS's output flags: video 1, audio 2. More images than the list takes come before the microphone.
+        _inputs = [.. Enumerable.Range(0, 70).Select(i => (object)new { inputName = $"Image {i}", inputKindCaps = 1L }),
+            new { inputName = "Webcam", inputKindCaps = 3L }, new { inputName = "Mic/Aux", inputKindCaps = 0x80000002L }];
+        var obs = Monitor(Password);
+        await obs.StartAsync(default);
+        try
+        {
+            await Until(() => obs.Snapshot().Connected);
+            Assert.Equal(["Webcam", "Mic/Aux"], InputNames(await UntilDeck(obs)));
+            lock (_requests) Assert.Equal(2, _requests.Count(r => r == "GetInputVolume")); // the images were not even asked
+        }
+        finally { await obs.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task DeckWithoutInputCapsDropsWhatObsSaysHasNoAudio()
+    {
+        // more images than the list takes come first: they do not use up its places
+        _inputs = [.. Enumerable.Range(0, 70).Select(i => (object)new { inputName = $"Image {i}" }),
+            new { inputName = "Busy mic" }, new { inputName = "Mic/Aux" }];
+        for (var i = 0; i < 70; i++) _refuseInput[$"Image {i}"] = 604; // "The specified input does not support audio."
+        _refuseInput["Busy mic"] = 500; // any other refusal says nothing about audio: it stays, without a volume
+        var obs = Monitor(Password);
+        await obs.StartAsync(default);
+        try
+        {
+            await Until(() => obs.Snapshot().Connected);
+            var deck = await UntilDeck(obs);
+            Assert.Equal(["Busy mic", "Mic/Aux"], InputNames(deck));
+            Assert.Null(deck["inputs"]![0]!["volume"]);
+        }
+        finally { await obs.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task MicsOffCameraOffStopsTheVirtualCameraWithoutTogglingIt()
+    {
+        _virtualCamActive = true;
+        // a privacy action: it does not need the OBS widget's control option
+        var obs = Monitor(Password, control: false);
+        await obs.StartAsync(default);
+        try
+        {
+            await Until(() => obs.Snapshot().Connected);
+            Assert.Equal(VirtualCameraStop.Stopped, await obs.StopVirtualCamAsync(default));
+            Assert.False(_virtualCamActive);
+            // a camera that is already off stays off: StopVirtualCam is not sent again, and nothing toggles it on
+            Assert.Equal(VirtualCameraStop.AlreadyOff, await obs.StopVirtualCamAsync(default));
+            Assert.False(_virtualCamActive);
+            lock (_requests)
+            {
+                Assert.Single(_requests, r => r == "StopVirtualCam");
+                Assert.DoesNotContain("ToggleVirtualCam", _requests);
+            }
+        }
+        finally { await obs.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task MicsOffCameraOffReportsACameraObsDidNotStop()
+    {
+        _virtualCamActive = true;
+        lock (_refuse) _refuse.Add("StopVirtualCam");
+        var obs = Monitor(Password);
+        await obs.StartAsync(default);
+        try
+        {
+            await Until(() => obs.Snapshot().Connected);
+            Assert.Equal(VirtualCameraStop.Failed, await obs.StopVirtualCamAsync(default));
+            Assert.True(_virtualCamActive);
+            lock (_requests) Assert.DoesNotContain("ToggleVirtualCam", _requests);
+
+            // OBS without a virtual camera refuses the status request: still not reported as off
+            lock (_refuse) _refuse.Add("GetVirtualCamStatus");
+            Assert.Equal(VirtualCameraStop.Failed, await obs.StopVirtualCamAsync(default));
+        }
+        finally { await obs.StopAsync(default); }
+    }
+
+    [Fact]
+    public async Task MicsOffCameraOffSaysObsIsNotConnected()
+    {
+        _virtualCamActive = true;
+        var obs = Monitor(Password); // configured, but never connected
+        Assert.Equal(VirtualCameraStop.NotConnected, await obs.StopVirtualCamAsync(default));
+        lock (_requests) Assert.Empty(_requests);
+        Assert.True(_virtualCamActive);
     }
 
     private static async Task<JsonObject> UntilDeck(ObsMonitor obs)

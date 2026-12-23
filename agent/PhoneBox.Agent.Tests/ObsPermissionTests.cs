@@ -62,7 +62,15 @@ public sealed class ObsPermissionTests
     {
         await using var fixture = await ObsPermissionFixture.Create();
         fixture.Configure(pageEnabled: true, control: true, obsEnabled: true);
-        Assert.True((await fixture.Monitor.DeckSnapshot(default).WaitAsync(TimeSpan.FromSeconds(10)))["connected"]!.GetValue<bool>());
+        // DeckSnapshot answers "loading" after 1 s while the first discovery runs; a slow runner can take longer
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        var connected = false;
+        while (!connected && DateTime.UtcNow < deadline)
+        {
+            connected = (await fixture.Monitor.DeckSnapshot(default).WaitAsync(TimeSpan.FromSeconds(10)))["connected"]!.GetValue<bool>();
+            if (!connected) await Task.Delay(50);
+        }
+        Assert.True(connected);
         fixture.Configure(pageEnabled: true, control: true, obsEnabled: false);
         Assert.False((await fixture.Monitor.DeckSnapshot(default).WaitAsync(TimeSpan.FromSeconds(10)))["connected"]!.GetValue<bool>());
     }
@@ -178,7 +186,9 @@ public sealed class ObsPermissionFixture : IAsyncDisposable
             _client.Abort();
             _peer?.Abort();
             foreach (var task in new[] { _read, _serve }) if (task is not null)
-                try { await task.WaitAsync(TimeSpan.FromSeconds(5)); } catch (OperationCanceledException) { } catch (WebSocketException) { }
+                // the Abort above can land between a loop's state check and its next receive, which then finds the socket disposed
+                try { await task.WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or ObjectDisposedException) { }
         }
         finally
         {

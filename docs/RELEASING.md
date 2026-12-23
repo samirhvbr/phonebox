@@ -7,14 +7,45 @@
 4. Commit the reviewed scope, push `main`, and wait for the build and Pages workflows to pass.
 5. Run the **release** workflow on that commit. Use a draft for artifact review, or publish after the gates pass.
 
-The release workflow reuses the build checks, then tests and smoke-runs the agent on native Windows x64,
+The release workflow reuses the build checks, then tests and smoke-runs the agent on native Windows x64/ARM64,
 Linux x64/ARM64, and macOS ARM64/Intel runners. It builds the signed APK, signs the macOS agent with PhoneBox's own certificate, creates
 provenance attestations and SHA-256 checksums, and publishes the release notes from the changelog.
 The reusable artifact contract also checks the real upload/download boundary with transfer fixtures: exact release
 filenames and hashes, exclusion of debug intermediates, and the actual demo's Pages tar format. It never publishes
 a release or deploys Pages. Changes to Pages deployment still need a successful Pages workflow on `main`.
+Each macOS leg also builds `PhoneBox-<version>-<rid>.dmg`: the same signed agent in `PhoneBox.app` (`tools/make-macos-dmg.sh`), signed
+with the same certificate and identifier, so its designated requirement equals the zip's. `tools/check-macos-dmg.sh` mounts the image,
+verifies the signature, compares the two requirements and smoke-runs the agent from the app; `build.yml` runs the same steps with its
+throwaway certificate on every change. The DMG is not notarized (that needs an Apple Developer ID), so a copy downloaded to another Mac
+is blocked the first time and needs System Settings > Privacy & Security > Open Anyway (right-click > Open only works up to macOS 14).
+
+The Windows x64 leg also builds `PhoneBox-<version>-win-x64-setup.exe` (Inno Setup, `packaging/windows/PhoneBox.iss`,
+`tools/make-windows-installer.ps1`) around the same `PhoneBoxAgent.exe` the zip has, signed or not as the zip's is.
+`tools/test-windows-installer.ps1` installs it silently on the runner, runs the installed agent through `smoke-agent.py`,
+upgrades over it while the agent runs, checks the Startup shortcut follows the autostart task, and uninstalls it; `build.yml` runs
+the same on every change. It installs into `%LOCALAPPDATA%\PhoneBox\app`, so the agent's self-update keeps working. The `AppId`
+in the `.iss` must never change. Inno Setup is pinned in `tools/install-inno-setup.ps1`: bump it there and the next run tests it.
+The installer file itself is not Authenticode-signed (SignPath signs `PhoneBoxAgent.exe`).
+
+Each Linux leg also packs the same files as its zip into `PhoneBoxAgent-<version>-<rid>.tar.gz` with `tar`, which keeps
+the agent's run bit (`Compress-Archive` stores no Unix permissions), and checks that it did. The zip stays: the agent updates
+itself from it, never from the tarball. Both are in `SHA256SUMS-<version>.txt` and the attestation.
+
+The same leg then makes `PhoneBox-<version>-linux-<x64|arm64>.deb` and `PhoneBox-<version>-linux-<x86_64|aarch64>.rpm`
+from that `out/` folder with `tools/make-linux-packages.sh` (layout in `packaging/linux/`). nfpm is pinned in the script and
+checked against the SHA-256 its release published: to bump it, change `NFPM_VERSION` and both hashes from that release's
+`checksums.txt`. `tools/test-linux-packages.py` checks that both packages hold every file of `out/` byte for byte, then
+installs the `.deb` on the runner, starts its agent (which must report `managedBy: deb`) and removes it. The packages ship
+the `packaged` marker, so their agent never updates itself; they are in `SHA256SUMS-<version>.txt` and the attestation.
+
 Published releases update the Scoop bucket and generate winget manifests in a follow-up commit.
 Winget manifests are prepared for submission; generation alone does not mean the package is accepted into winget-pkgs.
+
+An agent running from `PhoneBox.app` updates itself from the release's DMG (`UpdateService.UpdateBundleAsync`): it downloads
+`PhoneBox-<version>-<rid>.dmg`, checks it against `SHA256SUMS-<version>.txt`, copies the new app out of the image, verifies its signature,
+swaps it for the running app (two renames in the same folder) and restarts. So a release must carry a DMG for every macOS `rid`, named
+`PhoneBox-<version>-<rid>.dmg`, or apps on that `rid` see no update; a folder the user cannot write to (an admin-only /Applications)
+makes the update fail with a message instead.
 
 The agent zips are self-contained single files: each one carries its own .NET runtime, so .NET security fixes
 reach users only through a PhoneBox release. When .NET ships a fix for Kestrel, TLS or the runtime, publish a patch

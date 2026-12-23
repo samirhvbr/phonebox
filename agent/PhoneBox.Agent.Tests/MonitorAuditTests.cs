@@ -43,8 +43,11 @@ public sealed class MonitorAuditTests : IDisposable
         });
 
         // "Add calendar" in the settings creates entries with an empty name, so two unnamed feeds are the normal case
-        var cfg = Config(new { calendars = new[] { new { name = "", url = url + "work" }, new { name = "", url = url + "home" } } });
-        var monitor = new CalendarMonitor(cfg, NullLogger<CalendarMonitor>.Instance);
+        // the calendars are named by a public-looking host and sent on to the test server here: the real fetch refuses
+        // this computer, both as a literal address and in its handlers
+        var named = url.Replace("127.0.0.1", "calendar.test");
+        var cfg = Config(new { calendars = new[] { new { name = "", url = named + "work" }, new { name = "", url = named + "home" } } });
+        using var monitor = new CalendarMonitor(cfg, NullLogger<CalendarMonitor>.Instance) { Handler = new ToThisComputer() };
         var refresh = typeof(CalendarMonitor).GetMethod("Refresh", BindingFlags.Instance | BindingFlags.NonPublic)!;
         Task Refresh() => (Task)refresh.Invoke(monitor, [cfg.Get().Calendars, CancellationToken.None])!;
 
@@ -58,6 +61,16 @@ public sealed class MonitorAuditTests : IDisposable
         Assert.Equal(2, monitor.Snapshot().Errors.Count);
         Assert.Equal(2, monitor.Snapshot().Events.Count);
         Assert.Equal(["home", "work"], monitor.Snapshot().Events.Select(e => e.Title).Order());
+    }
+
+    /// <summary>Sends every request to 127.0.0.1, where the test server listens.</summary>
+    private sealed class ToThisComputer() : DelegatingHandler(new SocketsHttpHandler())
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            request.RequestUri = new UriBuilder(request.RequestUri!) { Host = "127.0.0.1" }.Uri;
+            return base.SendAsync(request, ct);
+        }
     }
 
     // ------------------------------------------------------------------ 2. charge guard
@@ -179,13 +192,14 @@ public sealed class MonitorAuditTests : IDisposable
     {
         var selfProc = System.Diagnostics.Process.GetCurrentProcess();
         var pid = selfProc.Id;
-        var sessionsField = typeof(SessionMonitor).GetField("_sessions", BindingFlags.Instance | BindingFlags.NonPublic)!;
-        var sessionMon = new SessionMonitor(NullLogger<SessionMonitor>.Instance);
-        sessionsField.SetValue(sessionMon, new[]
+        var sessionMon = new SessionMonitor(NullLogger<SessionMonitor>.Instance)
         {
+            Sessions =
+            [
             new AgentSession("claude:s1", "claude", "older", "demo", "idle", null, 1000, 500, Pid: pid),
             new AgentSession("claude:s2", "claude", "newest", "demo", "busy", null, 5000, 500, Pid: pid),
-        });
+            ],
+        };
         var procMon = new ProcessMonitor(NullLogger<ProcessMonitor>.Instance, sessionMon);
         var detail = procMon.Detail(selfProc.ProcessName);
         var inst = Assert.Single(detail.Instances, i => i.Pid == pid);
@@ -199,12 +213,12 @@ public sealed class MonitorAuditTests : IDisposable
     [Fact]
     public void CodexProjectComesFromALongOrBomPrefixedFirstRecordAndWaitsForAnIncompleteOne()
     {
-        var readCwd = typeof(SessionMonitor).GetMethod("ReadCodexCwd", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var readCwd = typeof(SessionMonitor).GetMethod("ReadCodexMetadata", BindingFlags.Static | BindingFlags.NonPublic)!;
         string Cwd(byte[] content)
         {
             var file = Path.Combine(_dir, $"rollout-{Guid.NewGuid():N}.jsonl");
             File.WriteAllBytes(file, content);
-            return (string)readCwd.Invoke(null, [file])!;
+            return ((ValueTuple<string, bool>)readCwd.Invoke(null, [file])!).Item1;
         }
         static byte[] Utf8(string s) => Encoding.UTF8.GetBytes(s);
         const string Meta = """{"type":"session_meta","payload":{"cwd":"/work/demo","instructions":"__PAD__"}}""";

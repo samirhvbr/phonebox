@@ -7,16 +7,35 @@ public sealed class ControlDeckCommandTests
     private sealed class Native : IDeckNative
     {
         public readonly List<string> Writes=[];
+        public readonly List<(string Id,int? Volume,bool? Muted)> DeviceWrites=[];
+        public List<DeckDevice> More=[];
         public List<DeckSession> Sessions=[];
         public Dictionary<string,string> Defaults=new(){{"output:1","speaker"}};
-        public DeckAudio Audio()=>new(true,null,[new("speaker","Speaker","output",true,40,false,0,2),new("headset","Headset","output",false,60,false,0,2),new("mic","Mic","input",true,70,true,0,1)],Sessions.ToArray(),Defaults);
-        public bool Device(string id,int? volume,bool? muted,int? channel=null){Writes.Add("device:"+id);return true;}
+        public bool SavedDefaultIsTheDefaultOutput { get; set; }
+        public DeckAudio Audio()=>new(true,null,[new("speaker","Speaker","output",true,40,false,0,2),
+            new("headset","Headset","output",false,60,false,0,2),new("mic","Mic","input",true,70,true,0,1),..More],
+            Sessions.ToArray(),Defaults);
+        public bool CanRouteApplications => true;
+        public int? RouteApplication(string application, string deviceId, CancellationToken ct)
+        {
+            Writes.Add($"route:{application}:{deviceId}");
+            return 1;
+        }
+        public bool Device(string id,int? volume,bool? muted,int? channel=null)
+        {
+            Writes.Add("device:"+id);
+            DeviceWrites.Add((id,volume,muted));
+            return true;
+        }
         public bool Session(string id,int? volume,bool? muted){Writes.Add("session:"+id);Sessions=Sessions.Select(s=>s.Id==id?s with{Volume=volume??s.Volume,Muted=muted??s.Muted}:s).ToList();return true;}
         public bool DefaultDevice(string id,int? role=null){Writes.Add("default:"+id+":"+role);return true;}
         public IReadOnlyList<DeckMonitor> Monitors()=>[];
         public bool Brightness(string id,int value)=>false;
-        public IReadOnlyList<DeckItem> PowerPlans()=>[];
-        public Task<bool> PlatformAction(string kind,string target,string? argument,int value,CancellationToken ct){Writes.Add("platform:"+kind);return Task.FromResult(true);}
+        public IReadOnlyList<DeckItem> Plans=[];
+        public IReadOnlyList<DeckItem> PowerPlans()=>Plans;
+        public bool PlatformActionResult = true;
+        public string? LastPlatformTarget;
+        public Task<bool> PlatformAction(string kind,string target,string? argument,int value,CancellationToken ct){Writes.Add("platform:"+kind);LastPlatformTarget=target;return Task.FromResult(PlatformActionResult);}
         public Task<IReadOnlyList<DeckMedia>> Media(CancellationToken ct)=>Task.FromResult<IReadOnlyList<DeckMedia>>([new("Spotify.exe","Spotify","Track",true,0,100000,true,true,true,false,"None")]);
         public Task<bool> MediaAction(string id,string action,long value,CancellationToken ct){Writes.Add("media:"+action);return Task.FromResult(true);}
         public void Play(string id,string file,string? device,int volume){Writes.Add("sound:"+volume);}
@@ -28,25 +47,212 @@ public sealed class ControlDeckCommandTests
     }
     private sealed class Fixture : IDisposable
     {
+        public ConfigStore Config { get; }
         private readonly string _directory=Path.Combine(Path.GetTempPath(),"phonebox-controls-"+Guid.NewGuid().ToString("N"));
         public readonly Native Native=new();
         public readonly ControlDeck Deck;
         public long Now=1000;
-        public Fixture(string controls="{}")
+        public Fixture(string controls="{}", string configFields = "")
         {
             Directory.CreateDirectory(_directory);var path=Path.Combine(_directory,"config.json");
-            File.WriteAllText(path,"{\"controls\":"+controls+"}");
-            Deck=new(new ConfigStore(path),Native,NullLogger<ControlDeck>.Instance,()=>Now);
+            File.WriteAllText(path,"{\"controls\":"+controls+configFields+"}");
+            Config=new ConfigStore(path);
+            Deck=new(Config,Native,NullLogger<ControlDeck>.Instance,()=>Now);
         }
         public Task<DeckResult> Act(string kind,string id,int? value=null,string? op=null)=>Deck.Act(kind,id,op,value,null,null,default);
         public void Dispose(){Deck.Dispose();Directory.Delete(_directory,true);}
     }
 
     [Fact]
+    public async Task HiddenOutputsAreMarkedAndStaySentForTheDefaultAndTheRoutes()
+    {
+        using var f = new Fixture("""{"hiddenOutputs":["speaker","mic","disconnected"]}""");
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(await f.Deck.Snapshot(default));
+        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray().ToArray();
+        Assert.Equal(3, devices.Length); // a volume widget on the default output still finds it when it is hidden
+        // an input with a listed id is not hidden, and only a hidden output carries the mark
+        Assert.Equal(["speaker"], devices.Where(x => x.TryGetProperty("Hidden", out var h) && h.GetBoolean()).Select(x => x.GetProperty("Id").GetString()!));
+    }
+
+    [Fact]
+    public async Task NoHiddenOutputsPreservesAllDevices()
+    {
+        using var f = new Fixture();
+        var json = System.Text.Json.JsonSerializer.SerializeToElement(await f.Deck.Snapshot(default));
+        var devices = json.GetProperty("audio").GetProperty("Devices").EnumerateArray().ToArray();
+        Assert.Equal(3, devices.Length);
+        Assert.DoesNotContain(devices, x => x.TryGetProperty("Hidden", out _));
+    }
+
+    [Fact]
+    public void HiddenOutputsAreKeptOnceAndABadListReadsAsNone()
+    {
+        using var f = new Fixture("""{"hiddenOutputs":["speaker",null," ","speaker","headset"]}""");
+        Assert.Equal(["speaker", "headset"], f.Config.Get().Controls.HiddenOutputs);
+        // a malformed list costs only itself: the rest of the section is still read
+        foreach (var bad in new[] { "null", "42", "\"speaker\"", "{}" })
+        {
+            using var g = new Fixture($$"""{"hiddenOutputs":{{bad}},"allowPower":true}""");
+            Assert.Empty(g.Config.Get().Controls.HiddenOutputs);
+            Assert.True(g.Config.Get().Controls.AllowPower);
+        }
+        using var mixed = new Fixture("""{"hiddenOutputs":["speaker",42],"allowPower":true}""");
+        Assert.Equal(["speaker"], mixed.Config.Get().Controls.HiddenOutputs);
+        Assert.True(mixed.Config.Get().Controls.AllowPower);
+    }
+
+    [Fact]
+    public async Task MixerRoutesOnlyFromAnOptedInWidgetOnTheRequestingPhonesEnabledPages()
+    {
+        using var f = new Fixture(configFields: """
+            ,"phones":[{"id":"phone-a","pages":["audio"]},{"id":"phone-b","pages":["other"]}],
+            "pages":[
+              {"id":"audio","enabled":true,"widgets":[
+                {"id":"mixer","type":"audio-mixer","options":{"routeOutput":true}},
+                {"id":"default","type":"audio-mixer"}]},
+              {"id":"other","enabled":true,"widgets":[]},
+              {"id":"disabled","enabled":false,"widgets":[
+                {"id":"mixer","type":"audio-mixer","options":{"routeOutput":true}}]}]
+            """);
+        f.Native.Sessions = [new("stream", "Browser", 42, "speaker", 40, false, 0, "browser-bin")];
+        Task<DeckResult> Route(string phone, string? widget) =>
+            f.Deck.Act("route-application", "application:browser", null, null, null, null, default,
+                "headset", widget, phone);
+
+        Assert.False((await Route("phone-b", "audio/mixer")).Ok);
+        Assert.False((await Route("phone-a", "audio/default")).Ok);
+        Assert.False((await Route("phone-a", "disabled/mixer")).Ok);
+        Assert.False((await Route("phone-a", null)).Ok);
+        Assert.Empty(f.Native.Writes);
+        Assert.True((await Route("phone-a", "audio/mixer")).Ok);
+        Assert.Equal(["route:browser-bin:headset"], f.Native.Writes);
+    }
+
+    [Fact]
+    public async Task MixerRoutesOnlyTheApplicationsPickedOnTheWidget()
+    {
+        using var f = new Fixture(configFields: """
+            ,"pages":[{"id":"audio","enabled":true,"widgets":[
+              {"id":"list","type":"audio-mixer","options":{"routeOutput":true,"application":["spotify","browser"]}},
+              {"id":"other","type":"audio-mixer","options":{"routeOutput":true,"application":["spotify"]}},
+              {"id":"text","type":"audio-mixer","options":{"routeOutput":true,"application":"spotify"}},
+              {"id":"old","type":"audio-mixer","options":{"routeOutput":true,"application":"browser"}},
+              {"id":"all","type":"audio-mixer","options":{"routeOutput":true,"application":[]}}]}]
+            """);
+        f.Native.Sessions = [new("stream", "Browser", 42, "speaker", 40, false, 0, "browser-bin")];
+        Task<DeckResult> Route(string widget) =>
+            f.Deck.Act("route-application", "application:browser", null, null, null, null, default, "headset", "audio/" + widget);
+
+        Assert.False((await Route("other")).Ok);
+        Assert.False((await Route("text")).Ok);
+        Assert.Empty(f.Native.Writes);
+        Assert.True((await Route("list")).Ok);
+        Assert.True((await Route("old")).Ok);
+        Assert.True((await Route("all")).Ok);
+    }
+
+    [Fact]
+    public async Task MixerRejectsStaleSessionsInvalidOutputsAndOverlongTargets()
+    {
+        using var f = new Fixture(configFields: """
+            ,"pages":[{"id":"audio","enabled":true,"widgets":[
+              {"id":"mixer","type":"audio-mixer","options":{"routeOutput":true}}]}]
+            """);
+        f.Native.Sessions = [new("stream", "Browser", 42, "speaker", 40, false, 0, "browser-bin")];
+        Task<DeckResult> Route(string app, string? output) =>
+            f.Deck.Act("route-application", app, null, null, null, null, default, output, "audio/mixer");
+
+        Assert.False((await Route("application:ended", "headset")).Ok);
+        Assert.False((await Route("application:browser", "mic")).Ok);
+        Assert.False((await Route("application:browser", "unplugged")).Ok);
+        Assert.False((await Route("application:browser", null)).Ok);
+        f.Native.Sessions[0] = f.Native.Sessions[0] with { ProcessName = new string('x', 257) };
+        Assert.False((await Route("application:browser", "headset")).Ok);
+        Assert.Empty(f.Native.Writes);
+    }
+
+    private static AgentConfig Pages(string widgets, bool enabled = true) => System.Text.Json.JsonSerializer.Deserialize<AgentConfig>(
+        $$"""{"pages":[{"id":"p","enabled":{{(enabled ? "true" : "false")}},"widgets":{{widgets}}}]}""",
+        new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+
+    [Theory]
+    [InlineData("""[{"type":"equalizer","options":{"control":true}}]""", true, true)]
+    [InlineData("""[{"type":"stack","options":{"widgets":[{"type":"equalizer","options":{"control":true}}]}}]""", true, true)]
+    [InlineData("""[{"type":"equalizer"}]""", true, false)] // the option is off by default
+    [InlineData("""[{"type":"equalizer","options":{"control":false}}]""", true, false)]
+    [InlineData("""[{"type":"equalizer","options":{"control":true}}]""", false, false)] // on a disabled page
+    [InlineData("""[{"type":"device-volume","options":{"control":true}}]""", true, false)]
+    [InlineData("[]", true, false)]
+    public void TheEqualizerNeedsItsWidgetWithTheControlOptionOnAnEnabledPage(string widgets, bool pageEnabled, bool shown) =>
+        Assert.Equal(shown, ControlDeck.EqualizerShown(Pages(widgets, pageEnabled)));
+
+    [Theory]
+    [InlineData("on",null,"")]
+    [InlineData("band",50,"5")]
+    [InlineData("reset",null,"")]
+    public async Task ThePhoneCannotControlTheEqualizerWithoutTheOption(string op,int? value,string id)
+    {
+        // no page holds an Equalizer widget that allows it: the phone can neither start the filter chain nor move a band
+        using var f=new Fixture();
+        var r=await f.Act("equalizer",id,value,op);
+        Assert.False(r.Ok);
+        Assert.Contains("equalizer",r.Error);
+    }
+    [Fact]
+    public async Task APowerPlanChosenOnThePhoneIsShownActiveAtOnce()
+    {
+        using var f=new Fixture();
+        f.Native.Plans=[new("balanced","Balanced","power-plan","Active"),new("turbo","Turbo","power-plan","Available")];
+        await f.Deck.Snapshot(default);
+        var job=(Task?)typeof(ControlDeck).GetField("_hardwareJob",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.GetValue(f.Deck);
+        if(job is not null) await job;
+        Assert.True((await f.Act("power-plan","turbo")).Ok);
+        // the computer is read again only after 30 s: the plan shown is the one just chosen, not the last read
+        var json=System.Text.Json.JsonSerializer.Serialize(await f.Deck.Snapshot(default));
+        var plans=System.Text.Json.JsonDocument.Parse(json).RootElement.GetProperty("powerPlans").EnumerateArray()
+            .ToDictionary(p=>p.GetProperty("Id").GetString()!,p=>p.GetProperty("State").GetString());
+        Assert.Equal("Active",plans["turbo"]);Assert.Equal("Available",plans["balanced"]);
+        Assert.False((await f.Act("power-plan","unknown")).Ok);
+    }
+    [Fact]
     public async Task MissingExplicitProfileDeviceDoesNotWriteAnyLevels()
     {
         using var f=new Fixture("""{"profiles":[{"id":"profile","output":"unplugged","levels":[{"kind":"device","id":"speaker","volume":20,"muted":false}]}]}""");
         Assert.False((await f.Act("profile","profile")).Ok);Assert.Empty(f.Native.Writes);
+    }
+    [Fact]
+    public async Task AProfileLevelSavedForTheSystemOutputSetsTheDefaultOutput()
+    {
+        // captured while only the system output was listed (macOS before its Core Audio devices): "default" is the default output now
+        using var f=new Fixture("""{"profiles":[{"id":"profile","levels":[{"kind":"device","id":"default","volume":20,"muted":false}]}]}""");
+        f.Native.SavedDefaultIsTheDefaultOutput=true;
+        Assert.True((await f.Act("profile","profile")).Ok);
+        Assert.Equal(["device:speaker"],f.Native.Writes);
+    }
+    [Fact]
+    public async Task AProfileLevelForADeviceNamedDefaultIsNotMovedOutsideMacOs()
+    {
+        // a Pulse sink can itself be named "default": when it is gone the profile is refused, its level does not go to the default output
+        using var f=new Fixture("""{"profiles":[{"id":"profile","levels":[{"kind":"device","id":"default","volume":20,"muted":false}]}]}""");
+        Assert.False((await f.Act("profile","profile")).Ok);
+        Assert.Empty(f.Native.Writes);
+    }
+    [Fact]
+    public void ACapturedProfileKeepsOnlyTheMuteChoiceOfAMicrophoneWithOnlyAMute()
+    {
+        using var f=new Fixture();
+        f.Native.More.Add(new("conf","Conference mic","input",false,100,true,0,1,HasVolume:false));
+        var level=Assert.Single(f.Deck.CaptureProfile().Levels,l=>l.Id=="conf");
+        Assert.True(level.Muted);
+    }
+    [Fact]
+    public async Task AnOlderProfileLevelForAMicrophoneWithOnlyAMuteSetsOnlyItsMute()
+    {
+        using var f=new Fixture(
+            """{"profiles":[{"id":"profile","levels":[{"kind":"device","id":"conf","volume":100,"muted":true}]}]}""");
+        f.Native.More.Add(new("conf","Conference mic","input",false,100,false,0,1,HasVolume:false));
+        Assert.True((await f.Act("profile","profile")).Ok);
+        Assert.Equal([("conf",(int?)null,(bool?)true)],f.Native.DeviceWrites);
     }
     [Fact]
     public async Task ExplicitProfileOutputOverridesCapturedRoleSelection()
@@ -97,6 +303,7 @@ public sealed class ControlDeckCommandTests
         var chrome=Assert.Single(sessions.EnumerateArray(),s=>s.GetProperty("Id").GetString()=="application:chrome");
         Assert.Equal(.8,chrome.GetProperty("Peak").GetDouble(),.001);
         Assert.Equal(100,chrome.GetProperty("Volume").GetInt32());
+        Assert.Equal(["speaker", "headset"], chrome.GetProperty("OutputDeviceIds").EnumerateArray().Select(d => d.GetString()));
     }
     [Fact]
     public async Task SnapshotHidesInactiveSessionsButGroupedWritesStillReachThem()
@@ -144,8 +351,66 @@ public sealed class ControlDeckCommandTests
     {
         using var f=new Fixture("""{"allowPower":true}""");
         Assert.False((await f.Act("power","shutdown")).Ok);
+        Assert.False((await f.Act("power","hibernate")).Ok);
         Assert.False((await f.Act("power-arm","format-drive")).Ok);
         Assert.Empty(f.Native.Writes);
+    }
+
+    [Fact]
+    public async Task HibernatePowerActionRequiresOptInAndHoldAndReportsUnavailableCleanly()
+    {
+        using (var disabled = new Fixture())
+        {
+            var refused = await disabled.Act("power-arm", "hibernate");
+            Assert.False(refused.Ok);
+            Assert.Equal("Enable power controls in desktop settings", refused.Error);
+        }
+
+        using (var hiddenWidget = new Fixture("""{"allowPower":true}"""))
+        {
+            var blocked = await hiddenWidget.Act("power-arm", "hibernate");
+            Assert.False(blocked.Ok);
+        }
+
+        var cfgDir = Path.Combine(Path.GetTempPath(), "phonebox-hibernate-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(cfgDir);
+        try
+        {
+            var cfgPath = Path.Combine(cfgDir, "config.json");
+            File.WriteAllText(cfgPath, """{"controls":{"allowPower":true},"pages":[{"id":"p1","enabled":true,"widgets":[{"id":"pc1","type":"power-controls","options":{"showHibernate":true}}]}]}""");
+            var store = new ConfigStore(cfgPath);
+            var native = new Native();
+            using var deck = new ControlDeck(store, native, NullLogger<ControlDeck>.Instance, () => 1000);
+
+            var armed = await deck.Act("power-arm", "hibernate", null, null, null, null, default);
+            var armedFail = await deck.Act("power-arm", "hibernate", null, null, null, null, default);
+            Assert.True(armed.Ok);
+            Assert.NotNull(armed.Lease);
+            Assert.True(armedFail.Ok);
+            Assert.NotNull(armedFail.Lease);
+
+            // too early (< 1500 ms hold)
+            Assert.False((await deck.Act("power", "hibernate", null, null, null, armed.Lease, default)).Ok);
+
+            await Task.Delay(1600);
+            var ok = await deck.Act("power", "hibernate", null, null, null, armed.Lease, default);
+            Assert.True(ok.Ok);
+            Assert.Null(ok.Error);
+            Assert.Equal("hibernate", native.LastPlatformTarget);
+
+            // disabled/unsupported on Windows returns a clean error instead of throwing
+            native.PlatformActionResult = false;
+            var fail = await deck.Act("power", "hibernate", null, null, null, armedFail.Lease, default);
+            Assert.False(fail.Ok);
+            Assert.Equal("Hibernation is disabled or not supported on this device", fail.Error);
+        }
+        finally
+        {
+            if (Directory.Exists(cfgDir)) Directory.Delete(cfgDir, true);
+        }
+        // non-Windows portable backend returns false cleanly
+        using var portable = new PortableDeckNative(new AudioControl(), new MediaMonitor(NullLogger<MediaMonitor>.Instance), _ => null);
+        Assert.False(await portable.PlatformAction("power", "hibernate", null, 0, default));
     }
     [Fact]
     public async Task ZeroSoundVolumeIsPreserved()

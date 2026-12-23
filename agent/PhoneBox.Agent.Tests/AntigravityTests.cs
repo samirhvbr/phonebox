@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using System.Net;
 using System.Net.Security;
@@ -7,6 +8,7 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using PhoneBox.Agent;
 using Xunit;
 
@@ -15,6 +17,101 @@ using Xunit;
 /// </summary>
 public sealed class AntigravityTests
 {
+    [Fact]
+    public void AFailedCliReadWaitsHalfAnHourBeforeTheCliRunsAgain()
+    {
+        // a CLI that is not signed in can open Antigravity's sign-in each time it runs (#861)
+        Assert.True(QuotaMonitor.AntigravityCliDue(0, 5_000));
+        Assert.False(QuotaMonitor.AntigravityCliDue(1_000, 1_000 + 30_000));
+        Assert.False(QuotaMonitor.AntigravityCliDue(1_000, 1_000 + QuotaMonitor.AntigravityCliRetryMs - 1));
+        Assert.True(QuotaMonitor.AntigravityCliDue(1_000, 1_000 + QuotaMonitor.AntigravityCliRetryMs));
+    }
+
+    [Fact]
+    public void The_CLI_is_found_where_the_current_installer_puts_it_when_its_folder_is_not_on_PATH()
+    {
+        Assert.Equal(
+            [Path.Combine("C:/Users/u", ".gemini", "bin", "agy.exe"), Path.Combine("C:/Users/u/AppData/Local", "agy", "bin", "agy.exe")],
+            QuotaMonitor.AntigravityCliCandidates(true, "C:/Users/u", "C:/Users/u/AppData/Local"));
+        Assert.Equal([Path.Combine("/home/u", ".gemini", "bin", "agy")],
+            QuotaMonitor.AntigravityCliCandidates(false, "/home/u", ""));
+        Assert.Empty(QuotaMonitor.AntigravityCliCandidates(false, "", ""));
+    }
+
+    [Fact]
+    public void ProcessMatchingIsSinglePassCaseInsensitiveDistinctAndInDiscoveryPriority()
+    {
+        var enumerations = 0;
+        IEnumerable<(int Pid, string ProcessName)> Processes()
+        {
+            if (++enumerations > 1) throw new InvalidOperationException("Process input was enumerated twice");
+            yield return (3, "LANGUAGE_SERVER");
+            yield return (1, "antigravity ide");
+            yield return (2, "AGY");
+            yield return (2, "agy");
+            yield return (2, "language_server");
+            yield return (4, "unrelated");
+        }
+
+        Assert.Equal(
+            new[] { ("agy", 2), ("language_server", 3), ("language_server", 2), ("Antigravity IDE", 1) },
+            QuotaMonitor.MatchAntigravityProcesses(Processes()).ToArray());
+        Assert.Equal(1, enumerations);
+
+        var noMatches = QuotaMonitor.MatchAntigravityProcesses([(4, "unrelated")]);
+        Assert.Empty(noMatches);
+        Assert.Same(noMatches, QuotaMonitor.MatchAntigravityProcesses([]));
+    }
+
+    [Fact]
+    public void InstallationDetectionCoversCliAndPlatformLocationsWithoutEmptyRoots()
+    {
+        var cliCalls = 0;
+        Assert.True(QuotaMonitor.AntigravityInstalledHere(false, false, "", "",
+            _ => throw new InvalidOperationException("CLI should win"),
+            () => { cliCalls++; return "agy"; }));
+        Assert.Equal(1, cliCalls);
+
+        AssertInstalled(false, false, "/home/u", "", Path.Combine("/home/u", ".gemini", "antigravity"));
+        AssertInstalled(false, false, "/home/u", "", Path.Combine("/home/u", ".gemini", "antigravity-cli"));
+        AssertInstalled(false, true, "/Users/u", "", Path.Combine("/Users/u", "Applications", "Antigravity.app"));
+        AssertInstalled(false, true, "/Users/u", "", "/Applications/Antigravity.app");
+        AssertInstalled(true, false, "C:/Users/u", "C:/Users/u/AppData/Local",
+            Path.Combine("C:/Users/u/AppData/Local", "Programs", "Antigravity"));
+        AssertInstalled(true, false, "C:/Users/u", "C:/Users/u/AppData/Local",
+            Path.Combine("C:/Users/u/AppData/Local", "Antigravity"));
+
+        var checkedPaths = new List<string>();
+        cliCalls = 0;
+        Assert.False(QuotaMonitor.AntigravityInstalledHere(true, false, "", "",
+            path => { checkedPaths.Add(path); return false; },
+            () => { cliCalls++; return null; }));
+        Assert.Empty(checkedPaths);
+        Assert.Equal(1, cliCalls);
+
+        static void AssertInstalled(bool windows, bool macOs, string home, string localAppData, string installed) =>
+            Assert.True(QuotaMonitor.AntigravityInstalledHere(windows, macOs, home, localAppData,
+                path => path == installed, () => null));
+    }
+
+    [Fact]
+    public void MissingInstallationBackoffProgressesCapsAndResets()
+    {
+        var misses = 0;
+        var delays = new List<long>();
+        for (var i = 0; i < 6; i++)
+            delays.Add(QuotaMonitor.NextAntigravityDelayMs(ok: false, present: false, ref misses));
+        Assert.Equal(new long[] { 30_000, 60_000, 120_000, 240_000, 300_000, 300_000 }, delays);
+        Assert.Equal(4, misses);
+
+        Assert.Equal(60_000, QuotaMonitor.NextAntigravityDelayMs(ok: true, present: false, ref misses));
+        Assert.Equal(0, misses);
+        misses = 3;
+        Assert.Equal(30_000, QuotaMonitor.NextAntigravityDelayMs(ok: false, present: true, ref misses));
+        Assert.Equal(0, misses);
+        Assert.Equal(QuotaMonitor.AntigravityMaxBackoffMs, delays[^1]);
+    }
+
     [Fact]
     public async Task CliRequiresASuccessfulUsageCommandEnvelope()
     {
@@ -62,6 +159,50 @@ public sealed class AntigravityTests
         Assert.Equal(26.5, Assert.Single(provider.Limits).Percent);
         Assert.Equal("Antigravity", provider.Plan);
         Assert.Null(provider.Error);
+    }
+
+    [Theory]
+    [InlineData("1.5.22")]
+    [InlineData("1.5.30")]
+    public async Task CliWithTheUsageSubcommandRunsItInsteadOfPrintMode(string version)
+    {
+        // agy 1.5.30 gave no readable quota through print mode while `agy usage --json` did (#1683)
+        var calls = 0;
+        var provider = await QuotaMonitor.ReadAntigravityCliAsync("agy", CancellationToken.None, (start, timeout, ct) =>
+        {
+            calls++;
+            Assert.Equal("true", start.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+            Assert.Equal("false", start.Environment["BROWSER"]);
+            Assert.InRange(timeout.TotalSeconds, 1, 20);
+            if (calls == 1) return Task.FromResult(new ToolProcess.Result(0, version + "\n", ""));
+            Assert.Equal(new[] { "usage", "--json" }, start.ArgumentList);
+            return Task.FromResult(new ToolProcess.Result(0, """
+                {"status":"SUCCESS","num_turns":0,"command":{"name":"usage","data":{"groups":[
+                {"name":"Gemini Models","buckets":[
+                  {"id":"gemini-weekly","window":"weekly","remaining_fraction":0.9994,"reset_time":"2026-12-20T14:38:34Z"},
+                  {"id":"gemini-5h","window":"5h","remaining_fraction":0.9978,"reset_time":"2026-12-14T03:53:06Z"}]},
+                {"name":"Claude and GPT models","buckets":[
+                  {"id":"3p-weekly","window":"weekly","remaining_fraction":1},
+                  {"id":"3p-5h","window":"5h","remaining_fraction":1}]}]}}}
+                """, ""));
+        });
+        Assert.NotNull(provider);
+        Assert.Equal(2, calls);
+        Assert.Equal(new[] { "5-hour (Gemini)", "Weekly (Gemini)", "5-hour (Claude/GPT)", "Weekly (Claude/GPT)" },
+            provider.Limits.Select(l => l.Label));
+    }
+
+    [Fact]
+    public async Task CliBeforeTheUsageSubcommandKeepsThePrintModeCommand()
+    {
+        var args = new List<string[]>();
+        await QuotaMonitor.ReadAntigravityCliAsync("agy", CancellationToken.None, (start, _, _) =>
+        {
+            args.Add(start.ArgumentList.ToArray());
+            return Task.FromResult(start.ArgumentList[0] == "--version" ? new ToolProcess.Result(0, "1.5.21", "")
+                : new ToolProcess.Result(0, "{}", ""));
+        });
+        Assert.Equal(new[] { "-p", "/usage", "--output-format", "json", "--print-timeout", "15s" }, args[^1]);
     }
 
     [Theory]
@@ -265,7 +406,9 @@ public sealed class AntigravityTests
 
         using var http = new HttpClient(new Handler((_, _) => throw new InvalidOperationException("HTTPS went to the shared client")));
         using var https = new HttpClient(QuotaMonitor.NewLoopbackTlsHandler());
-        var provider = await QuotaMonitor.ReadAntigravityAsync(http, [new(port, "loopback-token", "https")], CancellationToken.None, https);
+        // a real TLS handshake: the first one on a busy Windows runner has taken longer than the 3 s a candidate gets
+        var provider = await QuotaMonitor.ReadAntigravityAsync(http, [new(port, "loopback-token", "https")], CancellationToken.None, https,
+            perEndpoint: TimeSpan.FromSeconds(20));
         Assert.NotNull(provider);
         Assert.Equal(75, Assert.Single(provider.Limits).Percent);
 
@@ -560,10 +703,10 @@ public sealed class AntigravityTests
     }
 
     /// <summary>
-    /// Verifies that single-group quota responses use standard 5-hour session and weekly labels.
+    /// Verifies that a lone group still names its models, so a missing group is not read as all quota used (#1535).
     /// </summary>
     [Fact]
-    public void ParseAntigravityLimits_SingleGroup_UsesSimpleLabels()
+    public void ParseAntigravityLimits_SingleGroup_KeepsGroupName()
     {
         var json = """
         {
@@ -595,13 +738,53 @@ public sealed class AntigravityTests
         var limits = QuotaMonitor.ParseAntigravityLimits(doc.RootElement);
 
         Assert.Equal(2, limits.Count);
-        Assert.Equal("5-hour session", limits[0].Label);
+        Assert.Equal("5-hour (Gemini)", limits[0].Label);
         Assert.Equal(98.0, limits[0].Percent);
         Assert.Equal("critical", limits[0].Severity);
 
-        Assert.Equal("Weekly", limits[1].Label);
+        Assert.Equal("Weekly (Gemini)", limits[1].Label);
         Assert.Equal(20.0, limits[1].Percent);
         Assert.Equal("normal", limits[1].Severity);
+    }
+
+    // agy 1.1.20 /usage with Antigravity 2.39 (#1535): only the Claude/GPT group, its 5-hour bucket paused while the
+    // weekly limit is reached
+    internal const string Agy239UsageReply = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models","buckets":[
+          {"id":"3p-weekly","window":"weekly","remaining_fraction":0,"reset_time":"2026-12-14T08:00:00Z"},
+          {"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}
+        """;
+
+    [Fact]
+    public void ACliReplyWithOnlyTheClaudeGroupIsLabelledAndSkipsThePausedBucket()
+    {
+        using var doc = JsonDocument.Parse(Agy239UsageReply);
+        var limit = Assert.Single(QuotaMonitor.ParseAntigravityLimits(doc.RootElement));
+        Assert.Equal("Weekly (Claude/GPT)", limit.Label);
+        Assert.Equal(100.0, limit.Percent);
+        Assert.Equal("critical", limit.Severity);
+    }
+
+    [Fact]
+    public void ADisabledBucketIsSkippedEvenWhenItReportsUsage()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"groups":[{"displayName":"Gemini Models","buckets":[
+              {"bucketId":"gemini-5h","window":"5h","disabled":true,"remainingFraction":0},
+              {"bucketId":"gemini-weekly","window":"weekly","disabled":false,"remainingFraction":0.79}]}]}
+            """);
+        var limit = Assert.Single(QuotaMonitor.ParseAntigravityLimits(doc.RootElement));
+        Assert.Equal("Weekly (Gemini)", limit.Label);
+        Assert.Equal(21.0, limit.Percent);
+    }
+
+    [Fact]
+    public void AGroupWithoutANameKeepsThePlainLabels()
+    {
+        using var doc = JsonDocument.Parse("""
+            {"groups":[{"buckets":[{"bucketId":"x-weekly","window":"weekly","remainingFraction":0.5}]}]}
+            """);
+        Assert.Equal("Weekly", Assert.Single(QuotaMonitor.ParseAntigravityLimits(doc.RootElement)).Label);
     }
 
     /// <summary>
@@ -654,5 +837,800 @@ public sealed class AntigravityTests
 
         using var docEmpty = JsonDocument.Parse("{}");
         Assert.Null(QuotaMonitor.ParseAntigravityPlan(docEmpty.RootElement));
+    }
+
+    [Fact]
+    public async Task CliRefreshSetsRemoteSshEnvSoAgyDoesNotLaunchBrowser()
+    {
+        var starts = new List<ProcessStartInfo>();
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+        {
+            starts.Add(start);
+            return Task.FromResult(start.ArgumentList[0] == "--version"
+                ? new ToolProcess.Result(0, "1.5.20\n", "")
+                : new ToolProcess.Result(0, """
+                    {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models",
+                    "buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]}]}}}
+                    """, ""));
+        });
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Ok, read.Outcome);
+        Assert.NotNull(read.Provider);
+        Assert.Equal(2, starts.Count);
+        Assert.All(starts, s =>
+        {
+            Assert.Equal("true", s.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+            Assert.Equal("false", s.Environment["BROWSER"]);
+            Assert.False(string.IsNullOrWhiteSpace(s.Environment["SSH_CONNECTION"]));
+            Assert.False(string.IsNullOrWhiteSpace(s.Environment["SSH_CLIENT"]));
+        });
+    }
+
+    [Fact]
+    public async Task ASignInInTheKeyringRunsAgyWithoutTheSshMarkers()
+    {
+        // agy skips the system keyring in a remote SSH session, so marking the run as one made a signed-in agy ask to
+        // sign in again: with a sign-in known to be stored, it runs as it is (BROWSER and the update switch stay)
+        var starts = new List<ProcessStartInfo>();
+        // an agent started from an SSH session passes its markers on unless they are taken out
+        var inherited = Environment.GetEnvironmentVariable("SSH_CLIENT");
+        Environment.SetEnvironmentVariable("SSH_CLIENT", "10.0.0.2 50000 22");
+        QuotaMonitor.AntigravityCliRead read;
+        try
+        {
+            read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            {
+                starts.Add(start);
+                return Task.FromResult(start.ArgumentList[0] == "--version"
+                    ? new ToolProcess.Result(0, "1.5.20\n", "")
+                    : new ToolProcess.Result(0, """
+                        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models",
+                        "buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]}]}}}
+                        """, ""));
+            }, signedIn: true);
+        }
+        finally { Environment.SetEnvironmentVariable("SSH_CLIENT", inherited); }
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Ok, read.Outcome);
+        Assert.Equal(2, starts.Count);
+        Assert.All(starts, s =>
+        {
+            Assert.Equal("true", s.Environment["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+            Assert.Equal("false", s.Environment["BROWSER"]);
+            Assert.False(s.Environment.ContainsKey("SSH_CONNECTION"));
+            Assert.False(s.Environment.ContainsKey("SSH_CLIENT"));
+        });
+    }
+
+    [Theory]
+    // gdbus's answer to Secret Service SearchItems: (unlocked items, locked items), paths only (#1049)
+    [InlineData("([objectpath '/org/freedesktop/secrets/collection/login/12'], @ao [])\n", true)]
+    [InlineData("(['/org/freedesktop/secrets/collection/login/3', '/org/freedesktop/secrets/collection/login/4'], @ao [])", true)]
+    [InlineData("([objectpath '/org/freedesktop/secrets/collection/other/2'], @ao [])", null)]   // agy reads the login collection
+    [InlineData("(@ao [], @ao [])\n", null)]                                                     // no sign-in stored
+    [InlineData("(@ao [], [objectpath '/org/freedesktop/secrets/collection/login/12'])", null)]  // locked: agy would ask to unlock
+    [InlineData("", null)]
+    [InlineData("Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown", null)]
+    public void OnlyAnUnlockedSecretServiceItemCountsAsASignIn(string output, bool? signedIn) =>
+        Assert.Equal(signedIn, QuotaMonitor.UnlockedSecretServiceItem(output));
+
+    [Theory]
+    // GNOME Keyring can name its unlocked default collection Default_5fkeyring instead of login (#1823)
+    [InlineData("([objectpath '/org/freedesktop/secrets/collection/Default_5fkeyring/14'], @ao [])", "/org/freedesktop/secrets/collection/Default_5fkeyring", true)]
+    [InlineData("([objectpath '/org/freedesktop/secrets/collection/other/2'], @ao [])", "/org/freedesktop/secrets/collection/Default_5fkeyring", null)]
+    [InlineData("(@ao [], [objectpath '/org/freedesktop/secrets/collection/Default_5fkeyring/14'])", "/org/freedesktop/secrets/collection/Default_5fkeyring", null)]
+    [InlineData("([objectpath '/org/freedesktop/secrets/collection/Default_5fkeyring2/14'], @ao [])", "/org/freedesktop/secrets/collection/Default_5fkeyring", null)]
+    public void TheDefaultCollectionCountsAsWellAsLogin(string output, string defaultCollection, bool? signedIn) =>
+        Assert.Equal(signedIn, QuotaMonitor.UnlockedSecretServiceItem(output, defaultCollection));
+
+    [Theory]
+    [InlineData("(objectpath '/org/freedesktop/secrets/collection/Default_5fkeyring',)\n", "/org/freedesktop/secrets/collection/Default_5fkeyring")]
+    [InlineData("(objectpath '/org/freedesktop/secrets/collection/login',)", "/org/freedesktop/secrets/collection/login")]
+    [InlineData("(objectpath '/',)", null)]                                                     // alias unset
+    [InlineData("Error: GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown", null)]
+    [InlineData("", null)]
+    public void TheDefaultAliasAnswerGivesTheCollectionPath(string output, string? path) =>
+        Assert.Equal(path, QuotaMonitor.SecretServiceCollectionPath(output));
+
+    [Fact]
+    public void TheSecretServiceQueryMatchesTheWindowsTarget()
+    {
+        // go-keyring writes service "gemini", user "antigravity" as "gemini:antigravity" on Windows
+        Assert.Equal("gemini:antigravity", QuotaMonitor.AntigravityCredentialTarget);
+        Assert.Equal("{'service': 'gemini', 'username': 'antigravity'}", QuotaMonitor.AntigravitySecretServiceQuery);
+    }
+
+    [Fact]
+    public void TheNewerSignInNameIsCheckedToo()
+    {
+        // agy 1.5.31 keeps its sign-in as "gemini:antigravity-unified" (#1799): the same service:user form
+        Assert.Equal("gemini:antigravity-unified", QuotaMonitor.AntigravityUnifiedCredentialTarget);
+        Assert.Equal("{'service': 'gemini', 'username': 'antigravity-unified'}", QuotaMonitor.AntigravityUnifiedSecretServiceQuery);
+    }
+
+    [Fact]
+    public async Task AnUnavailableReadSaysWhyWithoutQuotingOutput()
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList.Contains("--version")
+                ? new ToolProcess.Result(0, "1.5.31", "")
+                : new ToolProcess.Result(3, "secret-looking text", "")), signedIn: true);
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Unavailable, read.Outcome);
+        Assert.Equal("usage exited with 3", read.Why);
+    }
+
+    [Theory]
+    [InlineData("{\"status\":\"ERROR\",\"command\":{\"name\":\"private-marker\"}}", "usage reply status was not SUCCESS")]
+    [InlineData("{\"status\":\"SUCCESS\",\"command\":{\"name\":\"private-marker\"}}", "usage reply command was not usage")]
+    public async Task AnInvalidReplyEnvelopeGivesAFixedReasonNeverItsText(string reply, string why)
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList.Contains("--version")
+                ? new ToolProcess.Result(0, "1.5.31", "")
+                : new ToolProcess.Result(0, reply, "")), signedIn: true);
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Unavailable, read.Outcome);
+        Assert.Equal(why, read.Why);
+        Assert.DoesNotContain("private-marker", read.Why);
+    }
+
+    [Fact]
+    public async Task NoStoredSignInIsNotSignedInWithoutRunningAgy()
+    {
+        // an unsigned agy opens a browser sign-in on Windows (#861): it is not started at all
+        var started = 0;
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (_, _, _) =>
+        {
+            started++;
+            return Task.FromResult(new ToolProcess.Result(0, "1.5.20", ""));
+        }, signedIn: false);
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.AuthRequired, read.Outcome);
+        Assert.Null(read.Provider);
+        Assert.Equal(0, started);
+    }
+
+    [Theory]
+    [InlineData("Authentication required. Please visit the URL to log in:\n  https://accounts.google.com/o/oauth2/auth\n", "")]
+    [InlineData("Waiting for authentication (timeout 60s)...\nOr, paste the authorization code here and press Enter:", "")]
+    [InlineData("", "Authentication required")]
+    public async Task CliInteractiveSignInPromptReportsAuthRequired(string stdout, string stderr)
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList[0] == "--version"
+                ? new ToolProcess.Result(0, "1.5.20", "")
+                : new ToolProcess.Result(1, stdout, stderr)));
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.AuthRequired, read.Outcome);
+        Assert.Null(read.Provider);
+    }
+
+    [Theory]
+    [InlineData(1, """{"status":"ERROR","error":"Authentication required"}""")]
+    [InlineData(0, """{"status":"ERROR","error":"Authentication required"}""")]
+    public async Task CliJsonErrorOutputWithAuthPromptReportsAuthRequired(int exitCode, string stdout)
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList[0] == "--version"
+                ? new ToolProcess.Result(0, "1.5.20", "")
+                : new ToolProcess.Result(exitCode, stdout, "")));
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.AuthRequired, read.Outcome);
+        Assert.Null(read.Provider);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task AValidUsageReplyWinsOverSignInWordingOnStdErr(int exitCode)
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList[0] == "--version"
+                ? new ToolProcess.Result(0, "1.1.20", "")
+                : new ToolProcess.Result(exitCode, Agy239UsageReply, "Authentication required (cached credential refreshed)")),
+            signedIn: true);
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Ok, read.Outcome);
+        Assert.Equal("Weekly (Claude/GPT)", Assert.Single(read.Provider!.Limits).Label);
+    }
+
+    [Fact]
+    public async Task AUsageReplyWithOnlyPausedBucketsIsUnavailableNotSignedOut()
+    {
+        var read = await QuotaMonitor.ReadAntigravityCliOutcomeAsync("agy", CancellationToken.None, (start, _, _) =>
+            Task.FromResult(start.ArgumentList[0] == "--version"
+                ? new ToolProcess.Result(0, "1.1.20", "")
+                : new ToolProcess.Result(0, """
+                    {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Claude and GPT models",
+                    "buckets":[{"id":"3p-5h","window":"5h","disabled":true,"remaining_fraction":1}]}]}}}
+                    """, "")),
+            signedIn: true);
+        Assert.Equal(QuotaMonitor.AntigravityCliOutcome.Unavailable, read.Outcome);
+    }
+
+    [Fact]
+    public void AuthPromptDetectorIgnoresStructuredJsonStdout()
+    {
+        Assert.False(QuotaMonitor.IsAntigravityAuthPrompt("""{"status":"SUCCESS","note":"Authentication required"}"""));
+        Assert.True(QuotaMonitor.IsAntigravityAuthPrompt("Authentication required. Please visit the URL to log in:"));
+        Assert.True(QuotaMonitor.IsAntigravityAuthPrompt("""{"error":"Authentication required"}""", allowJson: true));
+    }
+
+    [Fact]
+    public async Task RefreshAntigravityBacksOffCliAfterAuthRequiredWithoutBlockingLocalEndpoints()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+        var endpoints = Array.Empty<QuotaMonitor.AntigravityEndpoint>();
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 25, null, 604800, "normal")], null, 1000, null);
+
+        // First poll: CLI asks for sign-in -> records clear error and waits 30 m before retrying CLI.
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => endpoints,
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+        Assert.Equal("Not signed in to Antigravity CLI", Assert.Single(monitor.Snapshot()).Error);
+
+        // 30 s later: still inside 30 m retry window -> CLI is NOT launched again.
+        tick = 31_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => endpoints,
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+        Assert.Equal("Not signed in to Antigravity CLI", Assert.Single(monitor.Snapshot()).Error);
+
+        // Local IDE server appears during CLI wait -> succeeds immediately and resets CLI wait.
+        tick = 61_000;
+        endpoints = [new QuotaMonitor.AntigravityEndpoint(18765, "tok")];
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => endpoints,
+            (_, _) => Task.FromResult<QuotaProvider?>(liveProvider),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+        Assert.Null(Assert.Single(monitor.Snapshot()).Error);
+
+        // After local IDE closes again, CLI is eligible immediately (wait was reset).
+        tick = 91_000;
+        endpoints = [];
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => endpoints,
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(2, cliCalls);
+    }
+
+    [Theory]
+    [InlineData(true, false, false, true, 0)]
+    [InlineData(false, true, false, true, 0)]
+    [InlineData(false, false, true, true, 1)]
+    [InlineData(false, false, false, false, 1)]
+    public async Task RefreshRecordsEndpointCliOrInstallationPresence(bool hasEndpoint, bool hasCli,
+        bool installed, bool expectedPresent, int expectedInstalledChecks)
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var installedChecks = 0;
+        var ok = await monitor.RefreshAntigravityOnceAsync(
+            () => hasEndpoint ? [new QuotaMonitor.AntigravityEndpoint(18765, "tok")] : [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => hasCli ? "agy" : null,
+            (_, _) => Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)),
+            () => 1_000,
+            CancellationToken.None,
+            () => { installedChecks++; return installed; });
+
+        Assert.False(ok);
+        Assert.Equal(expectedPresent, monitor.AntigravityLastPresent);
+        Assert.Equal(expectedInstalledChecks, installedChecks);
+        if (hasEndpoint || hasCli)
+            Assert.Equal("Could not read local Antigravity quotas", Assert.Single(monitor.Snapshot()).Error);
+        else
+            Assert.Empty(monitor.Snapshot());
+    }
+
+    [Fact]
+    public async Task RefreshAntigravityPreservesCachedLimitsOnAuthRequiredAndClearsStaleCliErrorWhenRemoved()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 1_000;
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 40, null, 604800, "normal")], null, 1000, null);
+
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+
+        tick = 10_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(2, cliCalls);
+        var snap = Assert.Single(monitor.Snapshot());
+        Assert.Equal("Not signed in to Antigravity CLI", snap.Error);
+        Assert.Equal(40, Assert.Single(snap.Limits).Percent);
+
+        // If CLI is uninstalled while a local endpoint exists and fails, stale CLI auth error must clear.
+        tick = 40_000;
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [new QuotaMonitor.AntigravityEndpoint(18765, "tok")],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => null,
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(2, cliCalls);
+        Assert.Equal("Could not read local Antigravity quotas", Assert.Single(monitor.Snapshot()).Error);
+    }
+
+    [Fact]
+    public async Task ManualRefreshClearsCliWaitOnlyAfterMinimumCooldown()
+    {
+        var monitor = new QuotaMonitor(NullLogger<QuotaMonitor>.Instance);
+        var cliCalls = 0;
+        long tick = 10_000;
+        var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+            [new QuotaLimit("Weekly", 12, null, 604800, "normal")], null, 1000, null);
+
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.AuthRequired, null)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+
+        // Immediate manual refresh within 60 s cooldown must NOT relaunch agy back to back.
+        tick = 20_000;
+        monitor.AntigravityAbsentMisses = 4;
+        monitor.NextAntigravityAt = 999_000;
+        monitor.OnAntigravityManualRefresh(tick);
+        Assert.Equal(0, monitor.AntigravityAbsentMisses);
+        Assert.Equal(0, monitor.NextAntigravityAt);
+        Assert.False(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(1, cliCalls);
+
+        // After 60 s cooldown, manual refresh lets CLI retry before the 30 m window ends.
+        tick = 70_000;
+        monitor.OnAntigravityManualRefresh(tick);
+        Assert.True(await monitor.RefreshAntigravityOnceAsync(
+            () => [],
+            (_, _) => Task.FromResult<QuotaProvider?>(null),
+            () => "agy",
+            (_, _) => { cliCalls++; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)); },
+            () => tick,
+            CancellationToken.None));
+        Assert.Equal(2, cliCalls);
+    }
+
+    [Fact]
+    public async Task RefreshAntigravitySkipsEndpointsAndCliAndClearsCacheWhenProviderIsDisabled()
+    {
+        var dir = Directory.CreateTempSubdirectory("pb-agy-gate-").FullName;
+        try
+        {
+            var path = Path.Combine(dir, "config.json");
+            File.WriteAllText(path, """
+                {
+                  "codexBar": { "providers": ["claude", "antigravity"] },
+                  "pages": [{ "id": "p", "title": "P", "enabled": true, "widgets": [
+                    { "id": "w", "type": "quotas", "x": 0, "y": 0, "w": 6, "h": 4, "options": {} }
+                  ]}]
+                }
+                """);
+            var store = new ConfigStore(path);
+            var monitor = new QuotaMonitor(store, NullLogger<QuotaMonitor>.Instance);
+            Assert.True(monitor.IsAntigravityEnabled());
+
+            var liveProvider = new QuotaProvider("antigravity", "Antigravity", "Pro",
+                [new QuotaLimit("Weekly", 15, null, 604800, "normal")], null, 1000, null);
+            Assert.True(await monitor.RefreshAntigravityOnceAsync(
+                () => [],
+                (_, _) => Task.FromResult<QuotaProvider?>(null),
+                () => "agy",
+                (_, _) => Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Ok, liveProvider)),
+                () => 1_000,
+                CancellationToken.None));
+            Assert.Single(monitor.Snapshot());
+
+            // Unticking Antigravity in Settings stops polling at once and clears cached state.
+            store.Save("""
+                {
+                  "codexBar": { "providers": ["claude"] },
+                  "pages": [{ "id": "p", "title": "P", "enabled": true, "widgets": [
+                    { "id": "w", "type": "quotas", "x": 0, "y": 0, "w": 6, "h": 4, "options": {} }
+                  ]}]
+                }
+                """);
+            Assert.False(monitor.IsAntigravityEnabled());
+
+            var called = false;
+            monitor.AntigravityAbsentMisses = 4;
+            monitor.NextAntigravityAt = 999_000;
+            var ok = await monitor.RefreshAntigravityOnceAsync(
+                () => { called = true; return []; },
+                (_, _) => { called = true; return Task.FromResult<QuotaProvider?>(null); },
+                () => { called = true; return "agy"; },
+                (_, _) => { called = true; return Task.FromResult(new QuotaMonitor.AntigravityCliRead(QuotaMonitor.AntigravityCliOutcome.Unavailable, null)); },
+                () => 31_000,
+                CancellationToken.None);
+            Assert.False(ok);
+            Assert.False(called);
+            Assert.Empty(monitor.Snapshot());
+            Assert.Equal(0, monitor.AntigravityAbsentMisses);
+            Assert.False(monitor.AntigravityLastPresent);
+            Assert.Equal(0, monitor.NextAntigravityAt);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+}
+
+[Collection("Process deadline")]
+public sealed class AntigravityCliProcessTests
+{
+    private static ProcessStartInfo Shell(string windows, string unix, string? marker = null)
+    {
+        var info = new ProcessStartInfo(OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe") : "/bin/sh");
+        foreach (var arg in OperatingSystem.IsWindows() ? new[] { "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", windows } : new[] { "-c", unix }) info.ArgumentList.Add(arg);
+        if (marker is not null) info.Environment["PB_TEST_MARKER"] = marker;
+        return info;
+    }
+
+    private static bool IsAlive(int pid)
+    {
+        try { using var p = Process.GetProcessById(pid); return !p.HasExited; }
+        catch (ArgumentException) { return false; }
+    }
+
+    [Fact]
+    public async Task UsageRunnerKillsSignInPromptImmediatelyInsteadOfWaitingForTimeout()
+    {
+        var marker = Path.Combine(Path.GetTempPath(), "pb-agy-auth-" + Guid.NewGuid());
+        try
+        {
+            var sw = Stopwatch.StartNew();
+            var run = await QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+                "[IO.File]::WriteAllText($env:PB_TEST_MARKER, [string]$PID); [Console]::Out.WriteLine('Authentication required. Please visit the URL to log in:'); [Console]::Out.Flush(); Start-Sleep -Seconds 60",
+                "echo $$ > \"$PB_TEST_MARKER\"; echo 'Authentication required. Please visit the URL to log in:'; exec sleep 60",
+                marker),
+                TimeSpan.FromSeconds(20),
+                CancellationToken.None);
+            sw.Stop();
+            Assert.True(run.AuthRequired);
+            Assert.Null(run.Result);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"Expected early kill on auth prompt, took {sw.Elapsed}");
+            Assert.True(File.Exists(marker));
+            var pid = int.Parse(File.ReadAllText(marker).Trim());
+            Assert.False(IsAlive(pid), "Antigravity CLI child survived early auth-prompt termination");
+        }
+        finally
+        {
+            try { File.Delete(marker); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public async Task UsageRunnerKillsSignInPromptOnStdErrAndAfterLargeVerbosePrefix()
+    {
+        var sw = Stopwatch.StartNew();
+        var run = await QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+            "[Console]::Error.Write(('x' * 9000) + \"`nAuthentication required. Please visit the URL to log in:`n\"); [Console]::Error.Flush(); Start-Sleep -Seconds 60",
+            "printf '%9000s\\nAuthentication required. Please visit the URL to log in:\\n' '' >&2; exec sleep 60"),
+            TimeSpan.FromSeconds(20),
+            CancellationToken.None);
+        sw.Stop();
+        Assert.True(run.AuthRequired);
+        Assert.Null(run.Result);
+        Assert.True(sw.Elapsed < TimeSpan.FromSeconds(10), $"Expected early kill on stderr auth prompt, took {sw.Elapsed}");
+    }
+
+    [Fact]
+    public async Task UsageRunnerThrowsTimeoutAndReapsChildWhenProcessHangs()
+    {
+        var marker = Path.Combine(Path.GetTempPath(), "pb-agy-to-" + Guid.NewGuid());
+        try
+        {
+            await Assert.ThrowsAsync<TimeoutException>(() => QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+                "[IO.File]::WriteAllText($env:PB_TEST_MARKER, [string]$PID); Start-Sleep -Seconds 60",
+                "echo $$ > \"$PB_TEST_MARKER\"; exec sleep 60",
+                marker),
+                TimeSpan.FromSeconds(4),
+                CancellationToken.None));
+            Assert.True(File.Exists(marker));
+            var pid = int.Parse(File.ReadAllText(marker).Trim());
+            Assert.False(IsAlive(pid), "Antigravity CLI child survived timeout");
+        }
+        finally
+        {
+            try { File.Delete(marker); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
+    public async Task UsageRunnerPropagatesCallerCancellationAndReapsChild()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+            "Start-Sleep -Seconds 60",
+            "exec sleep 60"),
+            TimeSpan.FromSeconds(20),
+            cts.Token));
+    }
+
+    [Fact]
+    public async Task UsageRunnerKeepsAValidUsageReplyWhenStdErrMentionsSignIn()
+    {
+        // #1535: stdout holds the usage reply, stderr then prints sign-in wording and agy exits normally
+        var json = AntigravityTests.Agy239UsageReply.ReplaceLineEndings("");
+        var run = await QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+            "[Console]::Out.Write('" + json + "'); [Console]::Out.Flush(); Start-Sleep -Milliseconds 500; [Console]::Error.WriteLine('Authentication required. Please visit the URL to log in:'); [Console]::Error.Flush()",
+            "printf '%s' '" + json + "'; sleep 0.5; echo 'Authentication required. Please visit the URL to log in:' >&2"),
+            TimeSpan.FromSeconds(20),
+            CancellationToken.None);
+        Assert.False(run.AuthRequired);
+        Assert.NotNull(run.Result);
+        Assert.NotNull(QuotaMonitor.AntigravityUsageLimits(run.Result!.Output));
+    }
+
+    [Fact]
+    public async Task UsageRunnerReturnsStructuredJsonWithoutEarlyTerminationEvenIfPhraseAppearsInJson()
+    {
+        var run = await QuotaMonitor.RunAntigravityUsageProcessAsync(Shell(
+            "[Console]::Out.Write('{\"status\":\"SUCCESS\",\"note\":\"Authentication required\",\"command\":{\"name\":\"usage\"}}')",
+            "printf '%s' '{\"status\":\"SUCCESS\",\"note\":\"Authentication required\",\"command\":{\"name\":\"usage\"}}'"),
+            TimeSpan.FromSeconds(20),
+            CancellationToken.None);
+        Assert.False(run.AuthRequired);
+        Assert.NotNull(run.Result);
+        Assert.Equal(0, run.Result!.ExitCode);
+        Assert.Contains("\"SUCCESS\"", run.Result.Output);
+    }
+
+    [Fact]
+    public void AntigravitySelect_KeepsNativeGeminiLimits_AndInheritsCodexBarPlanAndExtra_WhenCodexBarOmitsGemini()
+    {
+        var now = 1_700_000_000_000L;
+        var local = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Antigravity",
+            [
+                new("5-hour (Gemini)", 12, now + 3_600_000, 18000, "normal"),
+                new("Weekly (Gemini)", 8, now + 86_400_000, 604800, "normal"),
+                new("5-hour (Claude/GPT)", 0, null, 18000, "normal"),
+                new("Weekly (Claude/GPT)", 0, null, 604800, "normal"),
+            ],
+            null,
+            now - 10_000,
+            null,
+            Source: "native");
+        var external = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Google AI Ultra",
+            [
+                new("Claude and GPT", 0, null, 18000, "normal"),
+                new("Claude/GPT 5-hour", 0, null, 18000, "normal"),
+                new("Claude/GPT weekly", 0, null, 604800, "normal"),
+            ],
+            "Credits: 500",
+            now - 5_000,
+            null,
+            Source: "codexbar");
+
+        var selected = QuotaMonitor.AntigravitySelect(local, external, now);
+
+        Assert.NotNull(selected);
+        Assert.Equal("native", selected!.Source);
+        Assert.Equal(4, selected.Limits.Count);
+        Assert.Contains(selected.Limits, l => l.Label == "5-hour (Gemini)");
+        Assert.Equal("Google AI Ultra", selected.Plan);
+        Assert.Equal("Credits: 500", selected.Extra);
+    }
+
+    [Fact]
+    public void AntigravitySelect_KeepsNativePlan_WhenLocalPlanIsAlreadySpecific()
+    {
+        var now = 1_700_000_000_000L;
+        var local = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Pro",
+            [new("5-hour (Gemini)", 15, now + 3_600_000, 18000, "normal")],
+            "Local extra",
+            now - 10_000,
+            null,
+            Source: "native");
+        var external = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Google AI Ultra",
+            [new("Claude and GPT", 0, null, 18000, "normal")],
+            "Credits: 500",
+            now - 5_000,
+            null,
+            Source: "codexbar");
+
+        var selected = QuotaMonitor.AntigravitySelect(local, external, now);
+
+        Assert.NotNull(selected);
+        Assert.Equal("Pro", selected!.Plan);
+        Assert.Equal("Local extra", selected.Extra);
+    }
+
+    [Fact]
+    public void AntigravitySelect_PrefersFreshCodexBar_WhenCodexBarIncludesGeminiLimit()
+    {
+        var now = 1_700_000_000_000L;
+        var local = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Antigravity",
+            [new("5-hour (Gemini)", 15, now + 3_600_000, 18000, "normal")],
+            null,
+            now - 10_000,
+            null,
+            Source: "native");
+        var external = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Google AI Ultra",
+            [
+                new("5-hour (Gemini)", 20, now + 3_600_000, 18000, "normal"),
+                new("Claude/GPT 5-hour", 0, null, 18000, "normal"),
+            ],
+            null,
+            now - 5_000,
+            null,
+            Source: "codexbar");
+
+        var selected = QuotaMonitor.AntigravitySelect(local, external, now);
+
+        Assert.NotNull(selected);
+        Assert.Equal("codexbar", selected!.Source);
+        Assert.Equal(20, selected.Limits[0].Percent);
+    }
+
+    [Fact]
+    public void AntigravitySelect_FallsBackToFreshCodexBar_WhenNativeHasErrorOrNoLimits()
+    {
+        var now = 1_700_000_000_000L;
+        var localWithError = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Antigravity",
+            [new("5-hour (Gemini)", 15, now + 3_600_000, 18000, "normal")],
+            null,
+            now - 10_000,
+            "Antigravity process not running",
+            Source: "native");
+        var external = new QuotaProvider(
+            "antigravity",
+            "Antigravity",
+            "Google AI Ultra",
+            [new("Claude and GPT", 0, null, 18000, "normal")],
+            null,
+            now - 5_000,
+            null,
+            Source: "codexbar");
+
+        var selectedFromError = QuotaMonitor.AntigravitySelect(localWithError, external, now);
+        var selectedFromEmpty = QuotaMonitor.AntigravitySelect(localWithError with { Error = null, Limits = [] }, external, now);
+
+        Assert.Equal("codexbar", selectedFromError!.Source);
+        Assert.Equal("codexbar", selectedFromEmpty!.Source);
+    }
+
+    [Fact]
+    public void DaemonDiscoveryFilesProvideHttpsAndHttpEndpointsInRecencyOrder()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "phonebox-ag-daemon-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var baseTime = new DateTime(2026, 12, 1, 10, 0, 0, DateTimeKind.Utc);
+            var oldFile = Path.Combine(dir, "hub_41001.json");
+            var newFile = Path.Combine(dir, "hub_42001.json");
+            var deadFile = Path.Combine(dir, "hub_43001.json");
+            var badFile = Path.Combine(dir, "hub_44001.json");
+
+            File.WriteAllText(oldFile, """{"pid":101,"httpsPort":41002,"httpPort":41001,"csrfToken":"tok-old"}""");
+            File.WriteAllText(newFile, """{"pid":102,"httpsPort":42002,"httpPort":42001,"csrfToken":"tok-live"}""");
+            File.WriteAllText(deadFile, """{"pid":103,"httpsPort":43002,"httpPort":43001,"csrfToken":"tok-dead"}""");
+            File.WriteAllText(badFile, "{not-json");
+
+            File.SetLastWriteTimeUtc(oldFile, baseTime.AddMinutes(1));
+            File.SetLastWriteTimeUtc(newFile, baseTime.AddMinutes(3));
+            File.SetLastWriteTimeUtc(deadFile, baseTime.AddMinutes(4));
+            File.SetLastWriteTimeUtc(badFile, baseTime.AddMinutes(5));
+
+            var endpoints = QuotaMonitor.ReadAntigravityDaemonFiles(dir, pid => pid is 101 or 102).ToArray();
+
+            Assert.Equal(new QuotaMonitor.AntigravityEndpoint[]
+            {
+                new(42002, "tok-live", "https"),
+                new(42001, "tok-live", "http"),
+                new(41002, "tok-old", "https"),
+                new(41001, "tok-old", "http"),
+            }, endpoints);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DaemonDiscoveryFilesIgnoreMissingTokenTokenWithLineBreakAndInvalidPorts()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "phonebox-ag-daemon-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "hub_50001.json"), """{"pid":201,"httpsPort":50002,"httpPort":50001}""");
+            File.WriteAllText(Path.Combine(dir, "hub_50003.json"), """{"pid":202,"httpsPort":0,"httpPort":70000,"csrfToken":"tok-bad-ports"}""");
+            File.WriteAllText(Path.Combine(dir, "hub_50005.json"), """{"pid":203,"httpsPort":50006,"httpPort":50005,"csrfToken":"tok\r\nX-Injected: 1"}""");
+            File.WriteAllText(Path.Combine(dir, "hub_50007.json"), """{"pid":204,"httpsPort":50008,"csrfToken":"tok-line\nbreak"}""");
+            File.WriteAllText(Path.Combine(dir, "hub_50009.json"), """{"pid":205,"httpsPort":50010,"csrfToken":"tok\u0000nul"}""");
+            File.WriteAllText(Path.Combine(dir, "hub_50011.json"), """{"pid":206,"httpsPort":50012,"csrfToken":"tok\ud800"}""");
+
+            var endpoints = QuotaMonitor.ReadAntigravityDaemonFiles(dir, _ => true).ToArray();
+
+            Assert.Empty(endpoints);
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void FindAntigravityEndpointsPrefersDaemonFilesAndDeduplicatesDynamicPorts()
+    {
+        var endpoints = QuotaMonitor.FindAntigravityEndpoints(
+            name => name == "language_server"
+                ? [(51, "/opt/antigravity/language_server --csrf_token=dyn --https_server_port 0")]
+                : [],
+            pid => pid == 51
+                ? [new ListeningPorts.Listener(IPAddress.Loopback, 62001), new ListeningPorts.Listener(IPAddress.Loopback, 62002)]
+                : [],
+            () => [new QuotaMonitor.AntigravityEndpoint(62001, "tok-daemon", "https"), new QuotaMonitor.AntigravityEndpoint(62002, "dyn", "https")]).ToArray();
+
+        // 62002 with the same token is tried once; 62001 from a file with another token (maybe stale) keeps the process's own
+        Assert.Equal(new QuotaMonitor.AntigravityEndpoint[]
+        {
+            new(62001, "tok-daemon", "https"),
+            new(62002, "dyn", "https"),
+            new(62001, "dyn", "https"),
+        }, endpoints);
     }
 }

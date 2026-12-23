@@ -16,11 +16,17 @@ public sealed class TemplateDef
 public static class Catalog
 {
     public const int Cols = 12;
+    /// <summary>Rows on a phone. A tablet shows more (see the panel's grid.js); <see cref="MaxRows"/> is the limit.</summary>
     public const int Rows = 6;
+    /// <summary>Tallest page that can be saved. Widgets below row <see cref="Rows"/> show on a tablet and stay off a phone.</summary>
+    public const int MaxRows = 18;
+    /// <summary>The grid of a page arranged for upright in Settings › Pages (the panel's grid.js UPRIGHT_COLS / UPRIGHT_ROWS).</summary>
+    public const int UprightCols = 6;
+    public const int UprightRows = 12;
 
     private static readonly JsonSerializerOptions Opts = new() { PropertyNameCaseInsensitive = true };
 
-    public static readonly string WidgetsJson = Read("widgets.json");
+    public static readonly string WidgetsJson = Assemble(Read("widgets.json"), folder => Read($"www/widgets/{folder}/widget.json"));
     public static readonly string TemplatesJson = Read("templates.json");
 
     public static readonly IReadOnlyList<TemplateDef> Templates =
@@ -28,7 +34,9 @@ public static class Catalog
 
     private static readonly Dictionary<string, (int MinW, int MinH)> Sizes = LoadSizes();
 
-    public static bool IsWidget(string type) => Sizes.ContainsKey(type);
+    /// <summary>A built-in widget type, or a well-formed plugin widget type (<c>plugin:&lt;id&gt;:&lt;widget&gt;</c>) whether
+    /// or not that plugin is installed and on: a layout keeps such a widget, and the panel shows a placeholder for it.</summary>
+    public static bool IsWidget(string type) => Sizes.ContainsKey(type) || PluginIds.IsWidgetType(type);
 
     public static (int MinW, int MinH) MinSize(string type) => Sizes.TryGetValue(type, out var s) ? s : (1, 1);
 
@@ -40,6 +48,24 @@ public static class Catalog
         return doc.RootElement.EnumerateArray().ToDictionary(
             w => w.GetProperty("type").GetString()!,
             w => (w.GetProperty("minW").GetInt32(), w.GetProperty("minH").GetInt32()));
+    }
+
+    /// <summary>
+    /// The full catalog. A widget family with a folder of its own in the panel keeps its entries in that folder's
+    /// widget.json; widgets.json holds <c>{"type": "numpad", "folder": "numpad"}</c> in the entry's place, so the order
+    /// stays in one file. Entries are copied as written. tools/widget_catalog.py does the same for the Python tools.
+    /// </summary>
+    internal static string Assemble(string index, Func<string, string> readFolder)
+    {
+        using var doc = JsonDocument.Parse(index);
+        var entries = doc.RootElement.EnumerateArray().Select(entry =>
+        {
+            if (!entry.TryGetProperty("folder", out var folder)) return entry.GetRawText();
+            var type = entry.GetProperty("type").GetString();
+            using var family = JsonDocument.Parse(readFolder(folder.GetString()!));
+            return family.RootElement.EnumerateArray().Single(w => w.GetProperty("type").GetString() == type).GetRawText();
+        });
+        return "[\n  " + string.Join(",\n  ", entries) + "\n]\n";
     }
 
     private static string Read(string name)

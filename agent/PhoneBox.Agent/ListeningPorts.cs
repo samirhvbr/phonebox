@@ -23,7 +23,7 @@ internal static class ListeningPorts
 
     /// <summary>
     /// Lists the loopback (or all-interfaces) TCP listening ports of <paramref name="pid"/>, lowest first; a port open on
-    /// both families is listed once, with IPv4.
+    /// both families is listed twice, IPv4 first, since the two sockets can be different servers.
     /// </summary>
     public static IReadOnlyList<Listener> ForProcess(int pid, int max = DefaultMax)
     {
@@ -45,7 +45,7 @@ internal static class ListeningPorts
     }
 
     /// <summary>An IPv4-mapped IPv6 address (::ffff:127.0.0.2) as the IPv4 address it stands for.</summary>
-    private static IPAddress Plain(IPAddress address) => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
+    internal static IPAddress Plain(IPAddress address) => address.IsIPv4MappedToIPv6 ? address.MapToIPv4() : address;
 
     /// <summary>Whether a listener on this local address answers connections to the loopback address of its family.</summary>
     internal static bool ReachableOnLoopback(IPAddress address)
@@ -71,7 +71,7 @@ internal static class ListeningPorts
 
     // ---- Windows: GetExtendedTcpTable, never netstat (its state column is localized) ----
 
-    private const int AfInet = 2, AfInet6 = 23;
+    internal const int AfInet = 2, AfInet6 = 23;
     private const int TcpTableOwnerPidListener = 3;
     private const uint ErrorInsufficientBuffer = 122;
     private const int MibTcpStateListen = 2;
@@ -85,18 +85,21 @@ internal static class ListeningPorts
         ParseOwnerPidTable(ReadTcpTable(AfInet), ipv6: false, pid)
             .Concat(ParseOwnerPidTable(ReadTcpTable(AfInet6), ipv6: true, pid));
 
-    /// <summary>Reads the listener table of one address family; the table can grow between the size query and the read.</summary>
-    private static byte[] ReadTcpTable(int family)
+    /// <summary>
+    /// Reads a <c>TCP_TABLE_CLASS</c> table of one address family (the listeners by default); the table can grow between
+    /// the size query and the read. Empty on any failure.
+    /// </summary>
+    internal static byte[] ReadTcpTable(int family, int tableClass = TcpTableOwnerPidListener)
     {
         var size = 0;
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            var result = GetExtendedTcpTable(0, ref size, false, family, TcpTableOwnerPidListener, 0);
+            var result = GetExtendedTcpTable(0, ref size, false, family, tableClass, 0);
             if (result != ErrorInsufficientBuffer || size <= 0 || size > 16 << 20) return [];
             var buffer = Marshal.AllocHGlobal(size);
             try
             {
-                result = GetExtendedTcpTable(buffer, ref size, false, family, TcpTableOwnerPidListener, 0);
+                result = GetExtendedTcpTable(buffer, ref size, false, family, tableClass, 0);
                 if (result == 0)
                 {
                     var bytes = new byte[size];
@@ -111,12 +114,48 @@ internal static class ListeningPorts
     }
 
     /// <summary>
-    /// Decodes a <c>MIB_TCPTABLE_OWNER_PID</c> or <c>MIB_TCP6TABLE_OWNER_PID</c>: a 4-byte row count, then fixed-size rows.
-    /// Ports are in network byte order in the low 16 bits of their DWORD.
+    /// The program whose listener keeps <paramref name="address"/>:<paramref name="port"/> from being opened, as
+    /// "Code (PID 23788)". Windows only, from the same table; null elsewhere or when none is found.
     /// </summary>
-    internal static List<Listener> ParseOwnerPidTable(ReadOnlySpan<byte> table, bool ipv6, int pid)
+    public static string? ProgramOn(IPAddress address, int port)
     {
-        var ports = new List<Listener>();
+        if (!OperatingSystem.IsWindows()) return null;
+        try
+        {
+            if ((OwnerOf(ReadTcpTable(AfInet), ipv6: false, address, port) ?? OwnerOf(ReadTcpTable(AfInet6), ipv6: true, address, port)) is not { } pid) return null;
+            using var process = Process.GetProcessById(pid);
+            return $"{process.ProcessName} (PID {pid})";
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            return null; // the program may have just exited
+        }
+    }
+
+    /// <summary>
+    /// The process listening on this address and port, or on every interface of the same family.
+    /// Another loopback address on the same port (127.0.0.2) is a different endpoint and doesn't count.
+    /// </summary>
+    internal static int? OwnerOf(ReadOnlySpan<byte> table, bool ipv6, IPAddress address, int port)
+    {
+        foreach (var (pid, bound, boundPort) in ParseOwnerPidRows(table, ipv6))
+            // the address itself, or the wildcard of its own family: an IPv6 wildcard may be IPv6-only, and the table doesn't say
+            if (boundPort == port && (bound.Equals(address)
+                || bound.Equals(address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any))) return pid;
+        return null;
+    }
+
+    internal static List<Listener> ParseOwnerPidTable(ReadOnlySpan<byte> table, bool ipv6, int pid) =>
+        [.. ParseOwnerPidRows(table, ipv6).Where(r => r.Pid == pid).Select(r => new Listener(LoopbackFor(r.Address), r.Port))];
+
+    /// <summary>
+    /// Decodes a <c>MIB_TCPTABLE_OWNER_PID</c> or <c>MIB_TCP6TABLE_OWNER_PID</c>: a 4-byte row count, then fixed-size rows.
+    /// Ports are in network byte order in the low 16 bits of their DWORD. Keeps the listeners reachable on loopback, with
+    /// the address they are bound to.
+    /// </summary>
+    private static List<(int Pid, IPAddress Address, int Port)> ParseOwnerPidRows(ReadOnlySpan<byte> table, bool ipv6)
+    {
+        var ports = new List<(int, IPAddress, int)>();
         if (table.Length < 4) return ports;
         var count = BitConverter.ToUInt32(table[..4]);
         var rowSize = ipv6 ? Ipv6RowSize : Ipv4RowSize;
@@ -127,12 +166,11 @@ internal static class ListeningPorts
             var start = 4 + i * rowSize;
             if (start + rowSize > table.Length) break;
             var row = table.Slice((int)start, rowSize);
-            if (BitConverter.ToInt32(row[pidAt..]) != pid) continue;
             if (BitConverter.ToInt32(row[stateAt..]) != MibTcpStateListen) continue;
             var address = new IPAddress(row.Slice(addrAt, addrLength));
             if (!ReachableOnLoopback(address)) continue;
             var port = (row[portAt] << 8) | row[portAt + 1];
-            if (port is > 0 and <= 65535) ports.Add(new Listener(LoopbackFor(address), port));
+            if (port is > 0 and <= 65535) ports.Add((BitConverter.ToInt32(row[pidAt..]), Plain(address), port));
         }
         return ports;
     }
@@ -183,7 +221,7 @@ internal static class ListeningPorts
         return ports;
     }
 
-    private static IPAddress? ProcAddress(string hex)
+    internal static IPAddress? ProcAddress(string hex)
     {
         if (hex.Length is not (8 or 32)) return null;
         var bytes = new byte[hex.Length / 2];

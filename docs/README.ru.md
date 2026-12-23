@@ -11,6 +11,7 @@
   <a href="README.it.md">Italiano</a> ·
   <a href="README.pt.md">Português</a> ·
   <a href="README.pt-BR.md">Português (Brasil)</a> ·
+  <a href="README.ro.md">Română</a> ·
   <a href="README.nl.md">Nederlands</a> ·
   <a href="README.pl.md">Polski</a> ·
   <b>Русский</b> ·
@@ -25,6 +26,7 @@
   <a href="README.hi.md">हिन्दी</a> ·
   <a href="README.cs.md">Čeština</a> ·
   <a href="README.ar.md">العربية</a> ·
+  <a href="README.fa.md">فارسی</a> ·
   <a href="README.zh-Hant.md">中文（繁體）</a>
 </p>
 
@@ -49,7 +51,7 @@ Windows, Linux и macOS. Без root, без аккаунта PhoneBox и без
 <p align="center"><img src="hero-0.6.png" width="900" alt="PhoneBox на трёх телефонах"><br>
 <sub>Примеры макетов с демо-данными.</sub></p>
 
-PhoneBox объединяет полноэкранное **Android-приложение** с компактным **десктопным агентом**. Настройте панель в визуальном редакторе в браузере: **123 виджетов**, **30 шаблонов**, несколько страниц и предпросмотр в реальном времени.
+PhoneBox объединяет полноэкранное **Android-приложение** с компактным **десктопным агентом**. Настройте панель в визуальном редакторе в браузере: **140+ виджетов**, **31 шаблон**, несколько страниц и предпросмотр в реальном времени.
 
 ## Возможности
 

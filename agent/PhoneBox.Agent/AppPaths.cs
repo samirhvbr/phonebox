@@ -1,4 +1,7 @@
 using System.Reflection;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Text.Json;
 
 namespace PhoneBox.Agent;
 
@@ -31,10 +34,38 @@ public static class AppPaths
     /// <summary>Where install scripts put the agent; self-update only works for this copy.</summary>
     public static readonly string InstallDir = Path.Combine(LocalDir, "app");
 
+    internal static bool TryWriteIgnoredUsb(string outputPath, string? configPath = null)
+    {
+        try
+        {
+            string[] ignored;
+            try
+            {
+                var config = JsonSerializer.Deserialize<AgentConfig>(File.ReadAllText(configPath ?? ConfigPath), ConfigStore.ReadOpts)
+                    ?? throw new JsonException();
+                ignored = config.IgnoredDeviceSerials ?? [];
+            }
+            catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                ignored = [];
+            }
+
+            using var output = new StreamWriter(new FileStream(outputPath, FileMode.CreateNew, FileAccess.Write));
+            foreach (var serial in ignored.Select(s => s?.Trim()).OfType<string>()
+                .Where(s => s.Length > 0 && !s.Any(char.IsWhiteSpace)).Distinct(StringComparer.Ordinal))
+                output.WriteLine(serial);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            return false;
+        }
+    }
+
     /// <summary>"windows", "linux" or "macos".</summary>
     public static string Os => OperatingSystem.IsWindows() ? "windows" : OperatingSystem.IsMacOS() ? "macos" : "linux";
 
-    /// <summary>Release asset suffix for this machine: win-x64, linux-x64, linux-arm64, osx-arm64 or osx-x64.</summary>
+    /// <summary>Release asset suffix for this machine: win-x64, win-arm64, linux-x64, linux-arm64, osx-arm64 or osx-x64.</summary>
     public static string Rid =>
         (OperatingSystem.IsWindows() ? "win" : OperatingSystem.IsMacOS() ? "osx" : "linux") + "-" +
         (System.Runtime.InteropServices.RuntimeInformation.OSArchitecture == System.Runtime.InteropServices.Architecture.Arm64 ? "arm64" : "x64");
@@ -47,14 +78,37 @@ public static class AppPaths
         ?? "0.0.0";
 
     /// <summary>Writes the default settings file on first run.</summary>
-    public static void EnsureConfig()
+    public static void EnsureConfig() => EnsureConfig(ConfigPath);
+
+    /// <summary>
+    /// Writes the default settings to <paramref name="configPath"/> if it does not exist. On Linux the default shortcut keys
+    /// whose program is not found are left out (see <see cref="LinuxDefaultShortcuts"/>); <paramref name="programExists"/>
+    /// defaults to a lookup on PATH.
+    /// </summary>
+    internal static void EnsureConfig(string configPath, Func<string, bool>? programExists = null)
     {
-        if (File.Exists(ConfigPath)) return;
-        Directory.CreateDirectory(ConfigDir);
+        if (File.Exists(configPath)) return;
+        Directory.CreateDirectory(Path.GetDirectoryName(configPath)!);
         var name = OperatingSystem.IsMacOS() ? "config.default.macos.json" : OperatingSystem.IsLinux() ? "config.default.linux.json" : "config.default.json";
         using var src = Assembly.GetExecutingAssembly().GetManifestResourceStream(name)!;
-        using var dst = CreatePrivate(ConfigPath);
-        src.CopyTo(dst);
+        if (!OperatingSystem.IsLinux())
+        {
+            using var dst = CreatePrivate(configPath);
+            src.CopyTo(dst);
+            return;
+        }
+        // look for the programs before the file exists, so an interrupted lookup leaves no empty settings file behind
+        var text = LinuxDefaultShortcuts.Filter(new StreamReader(src).ReadToEnd(),
+            programExists ?? (program => ShortcutValues.Program(program) is not null),
+            Environment.GetEnvironmentVariable("TERMINAL"));
+        // create-if-absent: another start (the installer saving a port, say) may have written the file during the lookup,
+        // and its settings win
+        FileStream file;
+        try { file = CreateNewPrivate(configPath); }
+        catch (IOException) when (File.Exists(configPath)) { return; }
+        using (file)
+        using (var writer = new StreamWriter(file, new System.Text.UTF8Encoding(false)))
+            writer.Write(text);
     }
 
     private const UnixFileMode OwnerOnly = UnixFileMode.UserRead | UnixFileMode.UserWrite;
@@ -79,6 +133,23 @@ public static class AppPaths
         if (OperatingSystem.IsWindows())
             return new FileStream(path, new FileStreamOptions { Mode = FileMode.Create, Access = FileAccess.Write, Share = FileShare.None });
         File.Delete(path);
+        return CreateNewPrivate(path);
+    }
+
+    /// <summary>Create an owner-only file without replacing an existing one, even in a shared config directory.</summary>
+    internal static FileStream CreateNewPrivate(string path)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            var owner = identity.User ?? throw new UnauthorizedAccessException();
+            var acl = new FileSecurity();
+            acl.SetOwner(owner);
+            acl.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            acl.AddAccessRule(new FileSystemAccessRule(owner, FileSystemRights.FullControl, AccessControlType.Allow));
+            return new FileInfo(path).Create(FileMode.CreateNew, FileSystemRights.Write | FileSystemRights.ReadPermissions,
+                FileShare.None, 4096, FileOptions.None, acl);
+        }
         return new FileStream(path, new FileStreamOptions
         {
             Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None, UnixCreateMode = OwnerOnly,

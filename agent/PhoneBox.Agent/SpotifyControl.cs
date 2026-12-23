@@ -8,9 +8,10 @@ using System.Text.Json.Nodes;
 namespace PhoneBox.Agent;
 
 /// <summary>Spotify PKCE and refresh credentials remain on this computer. There is no browser login during polling.</summary>
-public sealed class SpotifyControl : IDisposable
+public sealed partial class SpotifyControl : IDisposable
 {
-    private sealed record Token(string ClientId, string Access, string Refresh, long Expires);
+    // Scope is null for tokens saved before we stored it
+    private sealed record Token(string ClientId, string Access, string Refresh, long Expires, string? Scope = null);
     private sealed record Pending(string State, string Verifier, string ClientId, long Expires);
     private readonly ConfigStore _config;
     private readonly AgentEndpoint _endpoint;
@@ -18,11 +19,15 @@ public sealed class SpotifyControl : IDisposable
     private readonly SemaphoreSlim _tokenGate = new(1, 1), _readGate = new(1, 1);
     private readonly Lock _gate = new();
     /// <summary>A published snapshot with the settings and credential generation it was read with.</summary>
-    private sealed record SnapshotEntry(JsonObject Value, (string ClientId, string ManualToken) Auth, long Generation, long ReadAt);
+    // Context: the playlist or album playing, kept on the computer to play a queued track inside it (#441); not sent to the phone
+    private sealed record SnapshotEntry(JsonObject Value, (string ClientId, string ManualToken) Auth, long Generation, long ReadAt, string? Context = null);
     private Pending? _pending;
     private Token? _token;
     private bool _tokenIsManual; // _token came from the manual token in settings, not from the credential file
     private volatile SnapshotEntry? _snapshot;
+    // whether the playing song is in liked songs, asked again only when the song changes
+    private sealed record LikedEntry(string Uri, long Generation, bool Liked);
+    private volatile LikedEntry? _liked;
     // Advanced (under _gate) when the account changes on this computer: connect or disconnect. Answers to requests
     // sent with an older generation must not be published or restore a rate limit. Settings changes (client id,
     // manual token) are caught by comparing CurrentAuth() instead.
@@ -34,8 +39,15 @@ public sealed class SpotifyControl : IDisposable
 
     public SpotifyControl(ConfigStore config, AgentEndpoint endpoint) : this(config, endpoint,
         new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(8) }) { }
-    internal SpotifyControl(ConfigStore config, AgentEndpoint endpoint, HttpClient http) { _config = config; _endpoint = endpoint; _http = http; }
-    private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    internal SpotifyControl(ConfigStore config, AgentEndpoint endpoint, HttpClient http)
+    {
+        _config = config; _endpoint = endpoint; _http = http;
+        _sweep = new System.Threading.Timer(_ => SweepLibrary(), null, LibrarySweep, LibrarySweep);
+    }
+    private readonly System.Threading.Timer _sweep;
+    // tests move it forward
+    internal long ClockSkew;
+    private long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + ClockSkew;
     private static string Base64(byte[] bytes) => Convert.ToBase64String(bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_');
     public string Begin()
     {
@@ -47,7 +59,9 @@ public sealed class SpotifyControl : IDisposable
         {
             ["client_id"] = client, ["response_type"] = "code", ["redirect_uri"] = RedirectUri, ["state"] = pending.State,
             ["code_challenge_method"] = "S256", ["code_challenge"] = Base64(SHA256.HashData(Encoding.ASCII.GetBytes(pending.Verifier))),
-            ["scope"] = "user-read-playback-state user-read-currently-playing user-modify-playback-state user-library-modify",
+            // only ask for library scopes when the widget is in use (#1283)
+            ["scope"] = "user-read-playback-state user-read-currently-playing user-modify-playback-state user-library-modify"
+                + (LibraryShown(_config.Get()) ? " " + LibraryScopes : ""),
         };
         return "https://accounts.spotify.com/authorize?" + string.Join('&', query.Select(p => Uri.EscapeDataString(p.Key) + "=" + Uri.EscapeDataString(p.Value)));
     }
@@ -75,19 +89,23 @@ public sealed class SpotifyControl : IDisposable
     private void NewGeneration()
     {
         lock (_gate) { Interlocked.Increment(ref _generation); _snapshot = null; Interlocked.Exchange(ref _retryAt, 0); }
+        lock (_library) _library.Clear();
     }
-    private async Task<Token> TokenRequest(Dictionary<string, string> fields, string client, string oldRefresh, CancellationToken ct)
+    private async Task<Token> TokenRequest(Dictionary<string, string> fields, string client, string oldRefresh, CancellationToken ct, string? oldScope = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, "https://accounts.spotify.com/api/token") { Content = new FormUrlEncodedContent(fields) };
         using var response = await _http.SendAsync(request, ct);
-        if (!response.IsSuccessStatusCode) throw new IOException("Spotify authorization failed; reconnect from desktop settings");
+        if (!response.IsSuccessStatusCode)
+            throw new IOException(TokenRefusal((int)response.StatusCode, await ReadSafely(response, ct)) + "; reconnect from desktop settings");
         using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         var root = doc.RootElement;
         var access = root.GetProperty("access_token").GetString();
         if (string.IsNullOrWhiteSpace(access)) throw new IOException("Spotify returned no access token");
         var refresh = root.TryGetProperty("refresh_token", out var r) && r.ValueKind == JsonValueKind.String && r.GetString() is { Length: > 0 } nextRefresh ? nextRefresh : oldRefresh;
         var seconds = root.TryGetProperty("expires_in", out var e) && e.TryGetInt32(out var value) ? Math.Clamp(value, 30, 86400) : 3600;
-        return new(client, access, refresh, Now + seconds * 1000L);
+        // refresh can omit scope, keep the old one
+        var scope = root.TryGetProperty("scope", out var sc) && sc.ValueKind == JsonValueKind.String ? sc.GetString() : oldScope;
+        return new(client, access, refresh, Now + seconds * 1000L, scope);
     }
     private void Save(Token token)
     {
@@ -132,7 +150,7 @@ public sealed class SpotifyControl : IDisposable
             if (!force && (_token.Expires == 0 || _token.Expires - Now > 60_000)) return _token.Access;
             if (_token.Refresh.Length == 0 || client.Length == 0) return null;
             var refreshed = await TokenRequest(new() { ["grant_type"] = "refresh_token", ["refresh_token"] = _token.Refresh,
-                ["client_id"] = client }, client, _token.Refresh, ct);
+                ["client_id"] = client }, client, _token.Refresh, ct, _token.Scope);
             Save(refreshed); return refreshed.Access;
         }
         finally { _tokenGate.Release(); }
@@ -142,13 +160,15 @@ public sealed class SpotifyControl : IDisposable
     /// snapshot compares the settings it was read with, so the generation stays.
     /// </summary>
     private void DropToken() { _token = null; _tokenIsManual = false; }
-    private async Task<JsonNode?> Request(HttpMethod method, string path, JsonNode? body, CancellationToken ct)
+    private async Task<JsonNode?> Request(HttpMethod method, string path, JsonNode? body, CancellationToken ct,
+        (long Generation, (string, string) Auth)? account = null, bool answer = true)
     {
         if (Interlocked.Read(ref _retryAt) > Now) throw new IOException("Spotify is rate limited; try again later");
         for (var attempt = 0; attempt < 2; attempt++)
         {
             var access = await Access(attempt > 0, ct) ?? throw new IOException("Connect Spotify in desktop settings");
             var generation = Interlocked.Read(ref _generation);
+            if (account is { } a && (a.Generation != generation || a.Auth != CurrentAuth())) throw new IOException(LibraryGone);
             using var request = new HttpRequestMessage(method, "https://api.spotify.com/v1/" + path);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
             if (body is not null) request.Content = new StringContent(body.ToJsonString(), Encoding.UTF8, "application/json");
@@ -161,8 +181,10 @@ public sealed class SpotifyControl : IDisposable
                 lock (_gate) if (Interlocked.Read(ref _generation) == generation) Interlocked.Exchange(ref _retryAt, until);
                 throw new IOException("Spotify is rate limited; try again later");
             }
-            if (!response.IsSuccessStatusCode) throw new IOException($"Spotify returned HTTP {(int)response.StatusCode}; check account permissions and the active player");
-            if (response.StatusCode == HttpStatusCode.NoContent) return null;
+            if (!response.IsSuccessStatusCode)
+                throw new RefusedException((int)response.StatusCode, Refusal((int)response.StatusCode, await ReadSafely(response, ct)));
+            // player commands can answer 200 with a body that isn't JSON; they don't need one
+            if (response.StatusCode == HttpStatusCode.NoContent || !answer) return null;
             var text = await response.Content.ReadAsStringAsync(ct);
             return string.IsNullOrWhiteSpace(text) ? null : JsonNode.Parse(text);
         }
@@ -190,23 +212,36 @@ public sealed class SpotifyControl : IDisposable
                 if (Cached(auth) is { } cached) return cached;
                 var generation = Interlocked.Read(ref _generation);
                 JsonObject value;
+                string? context = null;
                 try
                 {
-                    // episodes too: without additional_types an episode that is playing comes back empty
-                    var playing = await Request(HttpMethod.Get, "me/player/currently-playing?additional_types=track,episode", null, ct);
-                    var queue = await Request(HttpMethod.Get, "me/player/queue?additional_types=track,episode", null, ct);
+                    // episodes too: without additional_types an episode that is playing comes back empty.
+                    // me/player has the same item plus shuffle and repeat for the queue widget's buttons.
+                    var playing = await Request(HttpMethod.Get, "me/player?additional_types=track,episode", null, ct);
+                    JsonNode? queue;
+                    try { queue = await Request(HttpMethod.Get, "me/player/queue?additional_types=track,episode", null, ct); }
+                    // idle player: queue 404s with no active device (#1283)
+                    catch (RefusedException ex) when (ex.Status == 404 && playing?["item"] is null) { queue = null; }
                     value = new() { ["connected"] = true, ["current"] = TrackOf(playing?["item"]), ["playing"] = playing?["is_playing"]?.DeepClone(),
-                        ["queue"] = new JsonArray((queue?["queue"] as JsonArray ?? []).Take(30).Select(TrackOf).ToArray()) };
+                        ["queue"] = new JsonArray((queue?["queue"] as JsonArray ?? []).Take(30).Select(TrackOf).ToArray()),
+                        ["shuffle"] = playing?["shuffle_state"]?.DeepClone(), ["repeat"] = playing?["repeat_state"]?.DeepClone(),
+                        ["disallows"] = Disallowed(playing?["actions"]?["disallows"]) };
+                    context = ContextUri(playing?["context"]?["uri"]);
+                    if (value["current"]?["id"] is JsonValue current && current.TryGetValue<string>(out var uri) && LibraryAllowed() == true
+                        && ButtonsShown(_config.Get())
+                        && await Liked(uri, generation, ct) is { } liked) value["liked"] = liked;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
                 catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException or OperationCanceledException)
                 { value = new() { ["connected"] = false, ["error"] = ex is IOException ? ex.Message : "Spotify is unavailable" }; }
+                // settings shows a reconnect note, also while the player requests fail
+                if (LibraryShown(_config.Get()) && LibraryAllowed() == false) value["libraryReconnect"] = true;
                 var unchanged = CurrentAuth() == auth;
                 lock (_gate)
                 {
                     if (unchanged && Interlocked.Read(ref _generation) == generation)
                     {
-                        _snapshot = new(value, auth, generation, Now);
+                        _snapshot = new(value, auth, generation, Now, context);
                         return value;
                     }
                 }
@@ -215,6 +250,85 @@ public sealed class SpotifyControl : IDisposable
         }
         finally { _readGate.Release(); }
     }
+    // the player buttons Spotify won't take right now (playing from a radio can't repeat the playlist, for one)
+    private static readonly string[] PlayerActions = ["pausing", "resuming", "skipping_next", "skipping_prev", "toggling_shuffle", "toggling_repeat_context", "toggling_repeat_track"];
+    internal static JsonArray Disallowed(JsonNode? disallows) => new(PlayerActions
+        .Where(a => disallows?[a] is JsonValue v && v.TryGetValue<bool>(out var no) && no).Select(a => (JsonNode)JsonValue.Create(a)!).ToArray());
+    /// <summary>Whether a song is in liked songs; null when Spotify doesn't say, so the heart only saves.</summary>
+    private async Task<bool?> Liked(string uri, long generation, CancellationToken ct)
+    {
+        if (_liked is { } known && known.Uri == uri && known.Generation == generation) return known.Liked;
+        try
+        {
+            var answer = await Request(HttpMethod.Get, "me/library/contains?uris=" + Uri.EscapeDataString(uri), null, ct);
+            if (answer is not JsonArray { Count: 1 } list || list[0] is not JsonValue v || !v.TryGetValue<bool>(out var liked)) return null;
+            _liked = new(uri, generation, liked);
+            return liked;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+        catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException or OperationCanceledException) { return null; }
+    }
+    /// <summary>Spotify returned an HTTP error.</summary>
+    internal sealed class RefusedException(int status, string message) : IOException(message) { public int Status { get; } = status; }
+
+    /// <summary>
+    /// The message for a refused request: Spotify's own reason ("Premium required", "User not registered in the Developer
+    /// Dashboard"), cut to a short single line, and for 403 what usually causes it (#1238): since February 2026 an app in
+    /// Development Mode works only for Premium accounts, listed under User Management in the app's dashboard.
+    /// </summary>
+    internal static string Refusal(int status, string? body)
+    {
+        string? reason = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(body) && JsonNode.Parse(body)?["error"] is { } error)
+                reason = error is JsonValue ? error.GetValue<string>() : error["message"]?.GetValue<string>();
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException) { }
+        reason = OneLine(reason);
+        var head = $"Spotify returned HTTP {status}" + (reason is null ? "" : $" ({reason})");
+        return head + (status == 403
+            ? "; in Development Mode the app's owner needs Spotify Premium, and the account you connect must be listed under User Management in the app's Developer Dashboard"
+            : "; check account permissions and the active player");
+    }
+
+    /// <summary>
+    /// Why the token endpoint refused a sign-in or a refresh, from its OAuth answer
+    /// (<c>{"error":"invalid_grant","error_description":"Invalid authorization code"}</c>), so the log and the
+    /// callback page can say it (#1887). Never contains the code, the verifier or a token: only Spotify's own words.
+    /// </summary>
+    internal static string TokenRefusal(int status, string? body)
+    {
+        string? error = null, description = null;
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(body) && JsonNode.Parse(body) is JsonObject answer)
+            {
+                error = answer["error"] is JsonValue e && e.TryGetValue<string>(out var code) ? code : null;
+                description = answer["error_description"] is JsonValue d && d.TryGetValue<string>(out var text) ? text : null;
+            }
+        }
+        catch (JsonException) { }
+        var reason = OneLine(error is null ? description : description is null ? error : $"{error}: {description}");
+        return $"Spotify refused the sign-in with HTTP {status}" + (reason is null ? "" : $" ({reason})");
+    }
+
+    /// <summary>One line of at most 120 characters: a line or paragraph separator becomes a space, other control characters go.</summary>
+    private static string? OneLine(string? reason)
+    {
+        if (reason is null) return null;
+        reason = new string(reason.Select(c => c is '\u2028' or '\u2029' ? ' ' : c).Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (reason.Length > 120) reason = reason[..(char.IsHighSurrogate(reason[119]) ? 119 : 120)] + "…"; // never half an emoji
+        return reason.Length == 0 ? null : reason;
+    }
+
+    private static async Task<string?> ReadSafely(HttpResponseMessage response, CancellationToken ct)
+    {
+        try { var text = await response.Content.ReadAsStringAsync(ct); return text.Length > 4096 ? text[..4096] : text; }
+        // an unknown charset throws InvalidOperationException: the status alone still says what happened
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidOperationException) { return null; }
+    }
+
     /// <summary>
     /// What the phone gets for a track or an episode: its URI (to play it by id), name, artist or show, and a small cover
     /// from Spotify's own image server, the smallest one at least 64 px wide. Nothing else from Spotify's answer is passed on.
@@ -237,23 +351,78 @@ public sealed class SpotifyControl : IDisposable
     internal static bool CoverUrl(string? url) => url is not null && url.Length <= 200
         && System.Text.RegularExpressions.Regex.IsMatch(url, @"\Ahttps://i\.scdn\.co/image/[A-Za-z0-9]+\z");
 
+    /// <summary>The playing context when a track can be started inside it: Spotify takes an offset only in a playlist or an album.</summary>
+    internal static string? ContextUri(JsonNode? uri) =>
+        uri is JsonValue v && v.TryGetValue<string>(out var s) && PlaybackUri(s) && (s.StartsWith("spotify:playlist:") || s.StartsWith("spotify:album:")) ? s : null;
+
     internal static bool PlaybackUri(string value) => System.Text.RegularExpressions.Regex.IsMatch(value,
         @"\Aspotify:(?:track|episode|playlist|album):[A-Za-z0-9]{22}\z");
-    public async Task<DeckResult> Act(string action, string? id, CancellationToken ct)
+    internal const string NoPlayerButtons = "Turn on Player buttons on a Spotify queue widget";
+    internal const string SongChanged = "The song changed, try again";
+    internal static bool ButtonsShown(AgentConfig cfg) => cfg.Widgets(enabledPagesOnly: true).Any(w => w.Type == "media-queue" && w.Bool("controls") != false);
+
+    public async Task<DeckResult> Act(string action, string? id, CancellationToken ct, string? playlist = null)
     {
         try
         {
-            if (action == "favorite")
+            if (action is "play" or "pause" or "next" or "prev" or "shuffle" or "repeat" or "unfavorite" && !ButtonsShown(_config.Get()))
+                return new(false, NoPlayerButtons);
+            if (action is "favorite" or "unfavorite")
             {
+                // the account the song was read for; a reconnect meanwhile must not change the new one's library
+                var generation = Interlocked.Read(ref _generation);
+                var auth = CurrentAuth();
                 var state = await Snapshot(ct); var uri = state["current"]?["id"]?.GetValue<string>();
                 if (uri is null || !PlaybackUri(uri)) return new(false, "No Spotify item is playing");
-                await Request(HttpMethod.Put, "me/library?uris=" + Uri.EscapeDataString(uri), null, ct);
+                // the heart sends the song it shows; the old Save button sends none
+                if ((id is not null || action == "unfavorite") && id != uri) return new(false, SongChanged);
+                var like = action == "favorite";
+                await Request(like ? HttpMethod.Put : HttpMethod.Delete, "me/library?uris=" + Uri.EscapeDataString(uri), null, ct, (generation, auth), answer: false);
+                _liked = new(uri, generation, like);
+            }
+            else if (action is "play" or "pause")
+            {
+                try { await Request(HttpMethod.Put, "me/player/" + action + DeviceQuery(), null, ct, answer: false); }
+                // a fast second tap can ask for the state the player is already in, which Spotify refuses with 403
+                catch (RefusedException ex) when (ex.Status == 403)
+                {
+                    _snapshot = null;
+                    if ((await Snapshot(ct))["playing"]?.GetValue<bool?>() != (action == "play")) throw;
+                }
+            }
+            else if (action is "next" or "prev")
+                await Request(HttpMethod.Post, (action == "next" ? "me/player/next" : "me/player/previous") + DeviceQuery(), null, ct, answer: false);
+            else if (action == "shuffle")
+            {
+                if (id is not ("true" or "false")) return new(false, "Unknown Spotify control");
+                await Request(HttpMethod.Put, "me/player/shuffle?state=" + id + DeviceQuery('&'), null, ct, answer: false);
+            }
+            else if (action == "repeat")
+            {
+                if (id is not ("off" or "context" or "track")) return new(false, "Unknown Spotify control");
+                await Request(HttpMethod.Put, "me/player/repeat?state=" + id + DeviceQuery('&'), null, ct, answer: false);
             }
             else if (action == "play-queued")
             {
                 var state = await Snapshot(ct);
                 if (id is null || !PlaybackUri(id) || (state["queue"] as JsonArray)?.Any(t => t?["id"]?.GetValue<string>() == id) != true) return new(false, "That queue item is no longer available");
-                await Request(HttpMethod.Put, "me/player/play" + DeviceQuery(), new JsonObject { ["uris"] = new JsonArray(id) }, ct);
+                // Inside the playlist or album playing, so the tracks after it keep coming from there (#441). A track that
+                // isn't part of it (queued by hand, or one Spotify suggests after the playlist) may be refused, or accepted
+                // without anything playing: either way it then plays on its own as before.
+                var alone = true;
+                // the context of the same snapshot the queue was checked against, not of one a refresh put in its place
+                var entry = _snapshot;
+                if (ReferenceEquals(entry?.Value, state) && entry.Context is { } context && id.StartsWith("spotify:track:"))
+                {
+                    try
+                    {
+                        await Request(HttpMethod.Put, "me/player/play" + DeviceQuery(),
+                            new JsonObject { ["context_uri"] = context, ["offset"] = new JsonObject { ["uri"] = id } }, ct);
+                        alone = await Stopped(id, state["playing"]?.GetValue<bool?>() == true, ct);
+                    }
+                    catch (RefusedException) { }
+                }
+                if (alone) await Request(HttpMethod.Put, "me/player/play" + DeviceQuery(), new JsonObject { ["uris"] = new JsonArray(id) }, ct);
             }
             else if (action == "playlist")
             {
@@ -266,6 +435,10 @@ public sealed class SpotifyControl : IDisposable
                     : new JsonObject { ["context_uri"] = configured.Target };
                 await Request(HttpMethod.Put, "me/player/play" + DeviceQuery(), body, ct);
             }
+            else if (action is "play-playlist" or "play-track")
+            {
+                if (await PlayFromLibrary(action, id, playlist, ct) is { } refused) return refused;
+            }
             else return new(false, "Unknown Spotify control");
             _snapshot = null; return new(true);
         }
@@ -273,6 +446,32 @@ public sealed class SpotifyControl : IDisposable
         catch (Exception ex) when (ex is IOException or HttpRequestException or JsonException or OperationCanceledException)
         { return new(false, ex is IOException ? ex.Message : "Spotify is unavailable"); }
     }
-    private string DeviceQuery() => _config.Get().Controls.SpotifyDevice is { Length: > 0 } id ? "?device_id=" + Uri.EscapeDataString(id) : "";
-    public void Dispose() { _http.Dispose(); _tokenGate.Dispose(); _readGate.Dispose(); }
+    /// <summary>How long to wait between looks at what plays after a play request.</summary>
+    internal TimeSpan PlayCheckDelay { get; init; } = TimeSpan.FromMilliseconds(300);
+
+    // True if the player stopped after a context play (bad offset, #441), or is still paused on another track
+    // when the looks run out. A player that's just slow to switch is left alone, resending would drop the
+    // playlist (#1283).
+    private async Task<bool> Stopped(string id, bool wasPlaying, CancellationToken ct)
+    {
+        var stops = 0;
+        var paused = false;
+        for (var look = 0; look < 10; look++)
+        {
+            await Task.Delay(PlayCheckDelay, ct);
+            var now = await Request(HttpMethod.Get, "me/player/currently-playing?additional_types=track,episode", null, ct);
+            var item = now?["item"];
+            // a track relinked to another market's copy names the one asked for in linked_from
+            if (item is not null && (item["uri"]?.GetValue<string>() == id || item["linked_from"]?["uri"]?.GetValue<string>() == id)) return false;
+            // need two in a row, a switch can look stopped for a moment
+            paused = now?["is_playing"]?.GetValue<bool?>() != true;
+            var stopped = item is null || (wasPlaying && paused);
+            stops = stopped ? stops + 1 : 0;
+            if (stops == 2) return true;
+        }
+        // was paused and never started: Spotify took the request but ignored the offset
+        return !wasPlaying && paused;
+    }
+    private string DeviceQuery(char separator = '?') => _config.Get().Controls.SpotifyDevice is { Length: > 0 } id ? separator + "device_id=" + Uri.EscapeDataString(id) : "";
+    public void Dispose() { _sweep.Dispose(); _http.Dispose(); _tokenGate.Dispose(); _readGate.Dispose(); }
 }

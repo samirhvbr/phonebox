@@ -2,33 +2,67 @@
 // Frames arrive as "spectrum" stream events (~30 per second, 48 bands of 0–100); this widget merges them into its
 // own number of bars and animates the fall and the peak caps itself, so it stays smooth between frames.
 import { W } from '../registry.js';
-import { h, api, D, emit, streaming, t, pages, curPage } from '../main.js';
+import { h, api, D, eInk, E_INK_REFRESH_MS, emit, streaming, t, pages, curPage, idle, DEFAULT_AMBIENT } from '../main.js';
 
 const PALETTES = {
   classic: [[0, '#16a34a'], [0.55, '#84cc16'], [0.72, '#facc15'], [0.88, '#f97316'], [1, '#ef4444']],
   fire: [[0, '#7f1d1d'], [0.4, '#dc2626'], [0.7, '#f97316'], [1, '#fde047']],
   ice: [[0, '#1e3a8a'], [0.45, '#2563eb'], [0.75, '#22d3ee'], [1, '#f0f9ff']],
 };
+/**
+ * "Album colours" (#745): the colour the panel takes from the song's cover (the one the background tint follows, and its
+ * default teal when the tint is off), dark at the bottom, itself in the middle and light at the top.
+ */
+export function ambientStops(rgb) {
+  const c = String(rgb || '').split(',').map((v) => Number(v.trim()));
+  const [r, gg, b] = c.length === 3 && c.every((v) => Number.isFinite(v)) ? c : [45, 212, 191];
+  const hex = (f) => '#' + [r, gg, b].map((v) => Math.round(Math.max(0, Math.min(255, f(v)))).toString(16).padStart(2, '0')).join('');
+  return [[0, hex((v) => v * 0.45)], [0.6, hex((v) => v)], [1, hex((v) => v + (255 - v) * 0.6)]];
+}
 const FALL = { slow: 55, normal: 110, fast: 200 }; // bar fall, in % of the height per second
+const RISE_TAU = 0.06;                              // s: a bar climbs to a new level over ~150 ms instead of snapping to it
 const PEAK_HOLD = 450;                              // ms a peak cap waits before it drops
 const PEAK_GRAVITY = 260;                           // %/s² once it drops
+// ms without a frame before the bars start to fall. Longer than a Wi-Fi reconnect takes (the panel's stream rotates to
+// look for USB every minute, AgentStream.WIFI_ROTATE_MS, and comes back after about 300 ms): on a short gap the bars
+// hold their last level instead of dropping and climbing again (#1568).
+export const FRAME_GRACE = 1500;
+
+let lastEInkEmit = -Infinity;
 
 /** Called for every frame, from the live stream or the polling fallback below. */
 function frame(d) {
   if (!d || !Array.isArray(d.b)) return;
   D.spectrum = d.b;
   D.spectrumAt = Date.now();
+  if (eInk) {
+    if (D.spectrumAt - lastEInkEmit < E_INK_REFRESH_MS) return;
+    lastEInkEmit = D.spectrumAt;
+  }
   emit('spectrum');
 }
 window.addEventListener('phonebox-spectrum', (e) => frame(e.detail));
 
-// Every mounted Spectrum bars widget, with its page. A widget counts as on screen only while it is really visible:
-// not under the night screen, on the current page, and not in a Smart Stack card that is not showing. Mounted is not
-// enough: neighbouring pages and hidden stack cards stay mounted, and asking for them would keep the agent capturing.
+// Every mounted spectrum watcher (Spectrum bars, or a Custom HTML widget with "Receive the audio spectrum" on),
+// with its page. A widget counts as on screen only while it is really visible: not under the night screen, on the
+// current page, and not in a Smart Stack card that is not showing. Mounted is not enough: neighbouring pages and
+// hidden stack cards stay mounted, and asking for them would keep the agent capturing. Nor is a panel nobody can see
+// (idle(): screen off, another app in front, a hidden tab).
 const mountedBars = new Set();
-const shows = (m) => !document.body.classList.contains('night')
-  && m.box.isConnected && pages[curPage] === m.page && !m.box.closest('.stack-item:not(.active)');
+export const spectrumShown = (box, page) => !idle() && !document.body.classList.contains('night')
+  && box.isConnected && pages[curPage] === page && !box.closest('.stack-item:not(.active)');
+const shows = (m) => (m.shown ? m.shown() : spectrumShown(m.box, m.page));
 const onScreen = () => [...mountedBars].some(shows);
+
+/**
+ * Registers a mounted widget that wants audio spectrum frames so the agent keeps capturing while it is on screen.
+ * [shown], when given, is the widget's own rule for being on screen (a Pet that fills the screen is, on any page).
+ */
+export function watchSpectrum(box, page, shown) {
+  const entry = { box, page, shown };
+  mountedBars.add(entry);
+  return () => mountedBars.delete(entry);
+}
 
 // Keep the agent capturing while a visualizer is on screen (it stops by itself a few seconds after the last request),
 // and poll the frames when there is no live stream (desktop live preview, or the stream is reconnecting).
@@ -71,9 +105,9 @@ W.spectrum = {
     const me = { box, page: ctx.page };
     mountedBars.add(me);
     const bars =Math.max(4, Math.min(48, Math.round(+o.bars || 24)));
-    const style = PALETTES[o.style] ? o.style : (o.style === 'single' ? 'single' : 'classic');
+    const style = PALETTES[o.style] ? o.style : (o.style === 'single' || o.style === 'album' ? o.style : 'classic');
     const color = /^#[0-9a-f]{6}$/i.test(o.color || '') ? o.color : '#2dd4bf';
-    const stops = style === 'single' ? [[0, color], [1, color]] : PALETTES[style];
+    let stops = style === 'single' ? [[0, color], [1, color]] : style === 'album' ? [] : PALETTES[style], ambient = null;
     const segmented = o.segments !== false, peaks = o.peaks !== false;
     const fall = FALL[o.falloff] || FALL.normal;
 
@@ -101,6 +135,11 @@ W.spectrum = {
     ro.observe(wrap);
 
     const draw = () => {
+      if (style === 'album') {
+        // the cover colour changes with the song: new LED colours only when it does
+        const now = document.documentElement.style.getPropertyValue('--ambient').trim() || DEFAULT_AMBIENT;
+        if (now !== ambient) { ambient = now; stops = ambientStops(now); colors = []; }
+      }
       g.clearRect(0, 0, W2, H2);
       if (!W2 || !H2) return;
       const gap = Math.max(1, Math.round(W2 / bars * 0.18));
@@ -130,7 +169,7 @@ W.spectrum = {
           g.fillRect(x, H2 - v * H2, w, v * H2);
         }
         if (peaks && peak[i] > 0.5) {
-          g.fillStyle = style === 'single' ? color : 'rgba(226,232,240,.9)';
+          g.fillStyle = style === 'single' ? color : document.body.dataset.theme === 'white' ? '#333' : 'rgba(226,232,240,.9)';
           if (segmented) {
             // the cap is one LED, sitting just above the top lit one while the bar is at its peak
             const s = Math.min(segs - 1, Math.round((peak[i] / 100) * segs));
@@ -149,28 +188,44 @@ W.spectrum = {
       // neighbouring pages stay mounted and still get frames meant for the page on screen: an instance that is not
       // showing stops its loop and starts flat when it shows again (the next frame's update() kicks it)
       if (!shows(me)) { level.fill(0); peak.fill(0); target.fill(0); last = 0; draw(); return; }
-      const dt = last ? Math.min(0.1, (t - last) / 1000) : 0;
+      if (eInk) {
+        // frames stopped (agent gone, capture off): the bars go flat, as they fall in the other modes
+        if (Date.now() - (D.spectrumAt || 0) > 600) target.fill(0);
+        level.set(target);
+        peak.set(target);
+        last = 0;
+        draw();
+        return;
+      }
+      // the first frame after an idle spell has no previous time to measure: take one frame's worth, so the bars climb
+      // from wherever they rested instead of jumping to the level the frame brings
+      const dt = last ? Math.min(0.1, (t - last) / 1000) : 1 / 60;
       last = t;
+      // frames arrive at the agent's own pace (~30 per second, unevenly over Wi-Fi), so a bar climbs over a few frames
+      // instead of jumping to each frame's level: the same frame timing then reads as one smooth movement
+      const rise = 1 - Math.exp(-dt / RISE_TAU);
       let moving = false;
       for (let i = 0; i < bars; i++) {
-        level[i] = target[i] >= level[i] ? target[i] : Math.max(target[i], level[i] - fall * dt);
+        level[i] = target[i] >= level[i] ? level[i] + (target[i] - level[i]) * rise : Math.max(target[i], level[i] - fall * dt);
         if (level[i] >= peak[i]) { peak[i] = level[i]; peakAt[i] = t; peakV[i] = 0; }
         else if (t - peakAt[i] > PEAK_HOLD) { peakV[i] += PEAK_GRAVITY * dt; peak[i] = Math.max(level[i], peak[i] - peakV[i] * dt); }
         if (level[i] > 0.1 || peak[i] > 0.5 || target[i] > 0) moving = true;
       }
       // frames stopped (page left, agent gone): let everything fall, then idle without burning frames
-      if (Date.now() - (D.spectrumAt || 0) > 600) target.fill(0);
+      if (Date.now() - (D.spectrumAt || 0) > FRAME_GRACE) target.fill(0);
       draw();
-      if (moving || Date.now() - (D.spectrumAt || 0) < 600) raf = requestAnimationFrame(step);
+      if (moving || Date.now() - (D.spectrumAt || 0) < FRAME_GRACE) raf = requestAnimationFrame(step);
       else last = 0;
     };
     const kick = () => { if (!raf && shows(me)) raf = requestAnimationFrame(step); };
 
-    // the hint only while nothing arrives; it also says when the agent cannot capture (not Windows) or refuses to
+    // the hint only while nothing arrives; it also says when the agent cannot capture (not Windows, or Linux with the switch off) or refuses to
     // (live preview of a page that is not saved yet: capture only runs for a widget on an enabled, saved page)
     const hint = setInterval(() => {
       if (!box.isConnected) return clearInterval(hint);
       const stale = Date.now() - (D.spectrumAt || 0) > 3000;
+      // e-ink draws only when a frame comes: once they stop, draw once more so lit bars don't stay on screen
+      if (eInk && Date.now() - (D.spectrumAt || 0) > 600 && level.some((v) => v > 0)) kick();
       msg.textContent = t(D.spectrumShown === false ? 'w.spectrum.save' : D.spectrumOk === false ? 'w.spectrum.unavailable' : 'w.spectrum.waiting');
       msg.hidden = !stale;
     }, 1000);

@@ -2,12 +2,29 @@ using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using PhoneBox.Agent;
 using Xunit;
 
 public sealed class ChargeRecoveryTests
 {
+    [Theory]
+    [InlineData("", "no Home Assistant switch set")]
+    [InlineData("switch.a", null)]
+    public async Task DisablingRecoversOnlyWhenOffWasSubmitted(string entity, string? expectedError)
+    {
+        await using var f = new ChargeRecoveryFixture(gateOff: false);
+        f.Configure(entity, enabled: true);
+        Assert.Equal(expectedError, await f.Guard.Switch(f.Settings, "off"));
+        f.Configure(entity, enabled: false);
+        await f.Check();
+        var status = JsonSerializer.SerializeToElement(f.Guard.Status());
+        Assert.Equal(expectedError is null ? "on" : null, status.GetProperty("power").GetString());
+        Assert.Equal(expectedError, status.GetProperty("error").GetString());
+        Assert.Equal(expectedError is null ? ["off:switch.a", "on:switch.a"] : [], f.Calls);
+    }
+
     [Fact]
     public async Task DisablingAfterASettingsChangeRestoresTheOriginalPlug()
     {
@@ -205,13 +222,13 @@ public sealed class ChargeRecoveryFixture : IAsyncDisposable
     public bool Power(string id) { lock (_power) return _power.GetValueOrDefault(id, true); }
     public void FailNextOn() => Interlocked.Exchange(ref _failOn, 1);
 
-    public ChargeRecoveryFixture(bool gateOff = true)
+    public ChargeRecoveryFixture(bool gateOff = true, ILogger<ChargeGuard>? log = null)
     {
         Directory.CreateDirectory(_dir);
         _store = new ConfigStore(Path.Combine(_dir, "config.json"));
         var push = new PushStore(NullLogger<PushStore>.Instance, Path.Combine(_dir, "data.json"));
         _pushTimer = (System.Threading.Timer)typeof(PushStore).GetField("_saveTimer", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(push)!;
-        Guard = new ChargeGuard(_store, new HomeAssistant(_store, NullLogger<HomeAssistant>.Instance), push, _audio, NullLogger<ChargeGuard>.Instance);
+        Guard = new ChargeGuard(_store, new HomeAssistant(_store, NullLogger<HomeAssistant>.Instance), push, _audio, log ?? NullLogger<ChargeGuard>.Instance);
         if (!gateOff) ReleaseOff.TrySetResult();
         _serve = Serve();
     }

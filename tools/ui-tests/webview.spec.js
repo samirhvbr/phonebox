@@ -66,8 +66,59 @@ test('panel shows dismissible notice only when container query units are unsuppo
   }
 });
 
-test('panel says the WebView is too old to run it, and keeps the notice up', async ({ browser }) => {
+test('a dismissed WebView notice stays closed after the app starts again, until the WebView version changes', async ({ browser }) => {
+  // Android 5's last WebView is 95: the notice can't be acted on there, so closing it must outlast the session (#2107)
+  const noCq = () => {
+    const orig = window.CSS && window.CSS.supports ? window.CSS.supports.bind(window.CSS) : () => false;
+    window.CSS = window.CSS || {};
+    window.CSS.supports = (prop, val) => (String(prop).includes('cqw') || String(val).includes('cqw')) ? false : orig(prop, val);
+  };
+  const ua = (v) => `Mozilla/5.0 (Linux; Android 5.1.1; SM-T330) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/${v}.0.4638.74 Safari/537.36`;
+  const ctx = await browser.newContext({ userAgent: ua(95) });
+  try {
+    const first = await ctx.newPage();
+    await first.addInitScript(noCq);
+    await first.goto('/panel/');
+    await expect(first.locator('#webviewWarn')).toBeVisible();
+    await first.getByRole('button', { name: 'Dismiss WebView notice' }).click();
+    await expect(first.locator('#webviewWarn')).toBeHidden();
+    await first.close();
+    // a new page has a new sessionStorage, as a new start of the app does
+    const again = await ctx.newPage();
+    await again.addInitScript(noCq);
+    await again.goto('/panel/');
+    await again.waitForFunction(() => window.__pbUp);
+    await expect(again.locator('#webviewWarn')).toBeHidden();
+    // another WebView version: the notice may say something new, so it shows once more
+    await again.evaluate(() => localStorage.setItem('pb-wv-dismissed', '94'));
+    await again.reload();
+    await expect(again.locator('#webviewWarn')).toBeVisible();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('the iOS shell shows no Android WebView notice, even without container query units', async ({ browser }) => {
+  // the notice tells the user to update Android System WebView or Chrome: no use on iOS, whose WebKit comes with the OS
   const ctx = await browser.newContext();
+  try {
+    const iosPage = await ctx.newPage();
+    await iosPage.addInitScript(() => {
+      window.__phoneboxIOS = true; // set by the iOS shell at document start
+      const orig = window.CSS && window.CSS.supports ? window.CSS.supports.bind(window.CSS) : () => false;
+      window.CSS.supports = (prop, val) => (String(prop).includes('cqw') || String(val).includes('cqw')) ? false : orig(prop, val);
+    });
+    await iosPage.goto('/panel/');
+    await iosPage.waitForFunction(() => window.__pbUp); // booted, so the notice had its chance to show
+    await expect(iosPage.locator('#webviewWarn')).toBeHidden();
+  } finally {
+    await ctx.close();
+  }
+});
+
+test('panel says the WebView is too old to run it, and keeps the notice up', async ({ browser }) => {
+  // the version is the one in use: a phone maker's own WebView reports its own, whatever Google Play installed
+  const ctx = await browser.newContext({ userAgent: 'Mozilla/5.0 (Linux; Android 5.0; GEM-701L) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/37.0.0.0 Safari/537.36' });
   try {
     const oldPage = await ctx.newPage();
     // a WebView before Chromium 80 can't parse ?. — the inline check compiles a snippet with new Function
@@ -82,7 +133,7 @@ test('panel says the WebView is too old to run it, and keeps the notice up', asy
     await oldPage.goto('/panel/');
     const warn = oldPage.locator('#webviewWarn');
     await expect(warn).toBeVisible();
-    await expect(warn).toContainText('too old to run the panel');
+    await expect(warn).toContainText('This Android System WebView (version 37) is too old to run the panel');
     await expect(warn).toContainText('version 80 or later');
     await expect(oldPage.locator('#webviewWarnClose')).toBeHidden();
     // the boot-failure box would only bury the notice under syntax errors
